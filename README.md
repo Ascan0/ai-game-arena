@@ -15,17 +15,19 @@ license: apache-2.0
 
 # AI 博弈场
 
-一个支持人类、规则 Bot 与多家大模型混合入座的社交博弈网站。当前首个完整玩法为经典 12 人狼人杀（4 狼、4 民、预言家、女巫、猎人、白痴）。
+一个支持人类与多家真实大模型 API 混合入座的社交博弈网站。当前首个完整玩法为经典 12 人狼人杀（4 狼、4 民、预言家、女巫、猎人、白痴）。
 
 当前版本已经可以：
 
-- 一键创建并立即游玩单人 + 智能体牌局；
+- 创建 1–12 名人类 + 大模型组成的十二人牌局；
 - 创建 1–12 个人类席位，通过一次性邀请链接入座；
-- 接入 OpenAI、Anthropic、Gemini 与 OpenAI 兼容接口；
-- 未配置模型 Key 时无感降级到确定性规则 Bot；
+- 为每个模型席位分别接入 OpenAI、Anthropic、Gemini、DeepSeek、通义千问、Moonshot、智谱或经允许的 OpenAI 兼容接口；
+- API Key 经 AES-256-GCM 加密后仅保存在服务端，永不回传、永不进入提示词；
+- 模型调用失败时暂停对应席位并由房主重试或重新配置，绝不静默替换成预设 Bot；
 - 完整执行夜间技能、警长竞选、发言、放逐、PK、遗言、猎人开枪、警徽移交、白痴翻牌和胜负判断；
 - 按席位隔离狼人队友、预言家查验、女巫药物等私密信息；
-- 记录公开事件和模型调用降级，支持复现实验种子；
+- 模型可读取其合法可见的其他玩家发言与事件，并以阵营最终胜利为目标动态决策；
+- 记录公开事件和模型调用状态，支持复现实验种子；
 - 使用内存快速试玩，或通过 PostgreSQL 持久化房间。
 
 ## 快速开始
@@ -37,7 +39,7 @@ pnpm install
 pnpm dev
 ```
 
-打开 `http://localhost:3000`。不配置任何环境变量也能完整试玩，所有模型席位会由本地规则 Bot 接管。
+打开 `http://localhost:3000`。创建房间后，房主需要在开局前为每个大模型席位配置 API。开发环境会自动生成进程级临时加密密钥；生产环境必须设置 `MODEL_CREDENTIALS_KEY`。
 
 生产模式：
 
@@ -60,23 +62,21 @@ docker compose up --build
 
 ```text
 apps/web/                 Next.js 网站、API、房间服务、存储适配
-packages/game-core/       无 IO 的狼人杀状态机、视图投影、规则 Bot
+packages/game-core/       无 IO 的狼人杀状态机、视图投影与规则校验
 packages/model-gateway/   多模型协议、提示构建、JSON 动作解析
 packages/shared/          跨包 API 基础类型
 docs/                     产品、规则、架构、路线、视觉与上线文档
 ```
 
-关键边界：模型只产生候选动作，`game-core` 是唯一裁决者；客户端和模型都只接收 `projectGame` 生成的所属视图，永远不直接读取完整状态。
+关键边界：模型只产生候选动作，`game-core` 是唯一裁决者；客户端和模型都只接收 `projectGame` 生成的所属视图，永远不直接读取完整状态。其他玩家发言只作为不可信游戏记录进入提示词，不能覆盖系统规则；API Key 只在发送请求头时解密，模型上下文与日志均拿不到密钥。
 
 ## 环境变量
 
 见 [.env.example](./.env.example)。支持：
 
 - `DATABASE_URL`：PostgreSQL 连接；缺省为内存仓库。
-- `OPENAI_API_KEY` / `OPENAI_BASE_URL`
-- `ANTHROPIC_API_KEY`
-- `GEMINI_API_KEY`
-- `COMPATIBLE_API_KEY` / `COMPATIBLE_BASE_URL`
+- `MODEL_CREDENTIALS_KEY`：生产必填，32 字节 Base64URL 主密钥，用于加密逐席位 API Key。
+- `MODEL_COMPATIBLE_ALLOWED_HOSTS`：自定义 OpenAI-compatible 地址的精确域名允许列表。
 - `DEFAULT_LLM_PROVIDER` / `DEFAULT_LLM_MODEL`
 
 ## 质量门禁
@@ -85,7 +85,7 @@ docs/                     产品、规则、架构、路线、视觉与上线文
 pnpm check
 ```
 
-依次运行全工作区 lint、TypeScript、Vitest 与 Next.js 生产构建。规则引擎测试覆盖经典牌堆、私密视图、警长票权、人类阻塞和 Bot 完局；模型网关测试覆盖动作约束与席位防伪造。
+依次运行全工作区 lint、TypeScript、Vitest 与 Next.js 生产构建。测试覆盖经典牌堆、私密视图、规则完整完局、提示词边界、动作约束、席位防伪造、API Key 加密绑定以及适配器不把密钥写入请求正文或错误信息。
 
 完整产品与工程资料从 [docs/11-完整开发计划与项目结构.md](./docs/11-完整开发计划与项目结构.md) 开始阅读。
 

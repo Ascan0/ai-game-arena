@@ -11,9 +11,11 @@ import {
   type ModelProfile,
 } from "@ai-arena/game-core";
 import { createModelGateway } from "@ai-arena/model-gateway";
+import { decryptApiKey, encryptApiKey } from "../model-credentials";
+import { validateProviderConfig } from "../model-config";
 import { getRoomRepository } from "./repository";
 import { createToken, hashToken, tokenMatches } from "./tokens";
-import type { CreatedRoom, RoomRecord, RoomSummary, RoomViewResponse } from "./types";
+import type { CreatedRoom, ModelSeatConfiguration, RoomRecord, RoomSummary, RoomViewResponse, SeatModelCredential } from "./types";
 
 export interface CreateRoomOptions {
   name: string;
@@ -24,6 +26,15 @@ export interface CreateRoomOptions {
   autoStart?: boolean;
   seed?: string;
   model?: ModelProfile;
+}
+
+export interface ConfigureModelSeatOptions {
+  provider: string;
+  model: string;
+  apiKey?: string;
+  baseUrl?: string;
+  temperature: number;
+  strategy?: string;
 }
 
 function roomId(): string {
@@ -49,6 +60,13 @@ function controllerFor(index: number, humanCount: number, llmCount: number): Con
   return "bot";
 }
 
+function normalizeRoom(room: RoomRecord): RoomRecord {
+  room.modelCredentials ??= [];
+  room.modelRuns ??= [];
+  room.automationBlock ??= null;
+  return room;
+}
+
 function allHumansConnected(room: RoomRecord): boolean {
   return room.game.seats.every((seat) => seat.controller !== "human" || seat.connected);
 }
@@ -59,64 +77,119 @@ async function saveUpdated(room: RoomRecord, previousRevision: number): Promise<
   await getRoomRepository().save(room, previousRevision);
 }
 
-async function automate(room: RoomRecord, maxActions = 600): Promise<void> {
+function credentialFor(room: RoomRecord, seatId: number): SeatModelCredential | null {
+  return room.modelCredentials.find((credential) => credential.seatId === seatId) ?? null;
+}
+
+function modelConfigurationViews(room: RoomRecord): ModelSeatConfiguration[] {
+  return room.game.seats
+    .filter((seat) => seat.controller === "llm")
+    .map((seat) => {
+      const credential = credentialFor(room, seat.id);
+      return {
+        seatId: seat.id,
+        provider: credential?.provider ?? seat.model?.provider ?? "openai",
+        model: credential?.model ?? seat.model?.model ?? "gpt-4.1-mini",
+        temperature: credential?.temperature ?? seat.model?.temperature ?? 0.7,
+        baseUrl: credential?.baseUrl,
+        strategy: credential?.strategy,
+        configured: Boolean(credential),
+        updatedAt: credential?.updatedAt,
+      };
+    });
+}
+
+function allModelsConfigured(room: RoomRecord): boolean {
+  return room.game.seats.every((seat) => seat.controller !== "llm" || Boolean(credentialFor(room, seat.id)));
+}
+
+function hasAutomatedRequest(room: RoomRecord): boolean {
+  if (room.game.status !== "playing") return false;
+  return getActionRequests(room.game).some((request) => {
+    const controller = room.game.seats.find((seat) => seat.id === request.seatId)?.controller;
+    return controller === "bot" || controller === "llm";
+  });
+}
+
+function safeModelError(error: unknown): string {
+  const message = error instanceof Error ? error.message : "模型调用失败";
+  if (/^模型服务返回 HTTP \d{3}$/.test(message)) return message;
+  if (message.includes("超时") || message.includes("aborted")) return "模型请求超时";
+  if (message.includes("fetch failed") || message.includes("network")) return "模型服务网络请求失败";
+  if (/^(模型没有返回有效 JSON|模型动作类型|模型选择了不允许的目标|模型响应缺少文本内容|Anthropic 响应缺少文本内容|Gemini 响应缺少文本内容)/.test(message)) {
+    return message.slice(0, 180);
+  }
+  return "模型调用失败";
+}
+
+async function automate(room: RoomRecord, maxModelActions = 1): Promise<void> {
   const gateway = createModelGateway();
-  for (let step = 0; step < maxActions && room.game.status === "playing"; step += 1) {
+  let modelActions = 0;
+  for (let step = 0; step < 200 && room.game.status === "playing"; step += 1) {
     const request = getActionRequests(room.game).find((item) => {
       const controller = room.game.seats.find((seat) => seat.id === item.seatId)?.controller;
       return controller === "bot" || controller === "llm";
     });
     if (!request) return;
     const seat = room.game.seats.find((item) => item.id === request.seatId)!;
-    let action: GameAction;
-    if (seat.controller === "llm" && seat.model && gateway.isConfigured(seat.model)) {
-      try {
-        const result = await gateway.completeTurn({
-          view: projectGame(room.game, seat.id),
-          request,
-          profile: seat.model,
-          seatName: seat.name,
-        });
-        action = result.action;
-        room.modelRuns.push({
-          seatId: seat.id,
-          provider: result.provider,
-          model: result.model,
-          latencyMs: result.latencyMs,
-          fallback: false,
-        });
-      } catch (error) {
-        action = chooseBotAction(room.game, request);
-        room.modelRuns.push({
-          seatId: seat.id,
-          provider: seat.model.provider,
-          model: seat.model.model,
-          latencyMs: 0,
-          fallback: true,
-          error: error instanceof Error ? error.message.slice(0, 180) : "模型调用失败",
-        });
-      }
-    } else {
-      action = chooseBotAction(room.game, request);
-      if (seat.controller === "llm") {
-        room.modelRuns.push({
-          seatId: seat.id,
-          provider: seat.model?.provider ?? "unconfigured",
-          model: seat.model?.model ?? "rule-bot-fallback",
-          latencyMs: 0,
-          fallback: true,
-          error: "未配置对应 API Key，已由本地规则 Bot 接管",
-        });
-      }
+    if (seat.controller === "bot") {
+      room.game = applyAction(room.game, chooseBotAction(room.game, request));
+      continue;
     }
-    room.game = applyAction(room.game, action);
+    const credential = credentialFor(room, seat.id);
+    if (!seat.model || !credential) {
+      room.automationBlock = {
+        seatId: seat.id,
+        message: "该模型席位尚未配置 API",
+        createdAt: new Date().toISOString(),
+      };
+      return;
+    }
+    try {
+      const result = await gateway.completeTurn({
+        view: projectGame(room.game, seat.id),
+        request,
+        profile: seat.model,
+        credentials: {
+          apiKey: decryptApiKey(credential.apiKey, room.id, seat.id),
+          baseUrl: credential.baseUrl,
+        },
+        strategy: credential.strategy,
+        seatName: seat.name,
+      });
+      room.game = applyAction(room.game, result.action);
+      room.automationBlock = null;
+      room.modelRuns.push({
+        seatId: seat.id,
+        provider: result.provider,
+        model: result.model,
+        latencyMs: result.latencyMs,
+        status: "success",
+        createdAt: new Date().toISOString(),
+      });
+      modelActions += 1;
+      if (modelActions >= maxModelActions) return;
+    } catch (error) {
+      const message = safeModelError(error);
+      room.modelRuns.push({
+        seatId: seat.id,
+        provider: seat.model.provider,
+        model: seat.model.model,
+        latencyMs: 0,
+        status: "error",
+        createdAt: new Date().toISOString(),
+        error: message,
+      });
+      room.automationBlock = { seatId: seat.id, message, createdAt: new Date().toISOString() };
+      return;
+    }
   }
-  if (room.game.status === "playing") throw new Error("自动推进超过安全上限");
+  if (room.game.status === "playing" && hasAutomatedRequest(room)) throw new Error("自动推进超过安全上限");
 }
 
 export async function createRoom(options: CreateRoomOptions): Promise<CreatedRoom> {
   if (options.humanCount < 1 || options.humanCount > 12) throw new Error("人类席位数必须为 1–12");
-  if (options.llmCount < 0 || options.humanCount + options.llmCount > 12) throw new Error("模型席位数不合法");
+  if (options.llmCount < 0 || options.humanCount + options.llmCount !== 12) throw new Error("API 模式下人类与模型席位必须合计 12 席");
   const id = roomId();
   const hostToken = createToken();
   const hostSeatToken = createToken();
@@ -156,11 +229,13 @@ export async function createRoom(options: CreateRoomOptions): Promise<CreatedRoo
     hostTokenHash: hashToken(hostToken),
     access,
     game,
+    modelCredentials: [],
     modelRuns: [],
+    automationBlock: null,
     createdAt: now,
     updatedAt: now,
   };
-  if (options.autoStart && allHumansConnected(room)) {
+  if (options.autoStart && allHumansConnected(room) && allModelsConfigured(room)) {
     room.game = startGame(room.game);
     await automate(room);
   }
@@ -170,7 +245,8 @@ export async function createRoom(options: CreateRoomOptions): Promise<CreatedRoo
 
 export async function joinRoom(id: string, inviteToken: string, playerName: string): Promise<{ seatToken: string; seatId: number }> {
   const repository = getRoomRepository();
-  const room = await repository.get(id);
+  const found = await repository.get(id);
+  const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
   if (room.game.status !== "lobby") throw new Error("游戏已经开始");
   const access = room.access.find((item) => tokenMatches(inviteToken, item.inviteTokenHash));
@@ -187,10 +263,12 @@ export async function joinRoom(id: string, inviteToken: string, playerName: stri
 
 export async function startRoom(id: string, hostToken: string): Promise<void> {
   const repository = getRoomRepository();
-  const room = await repository.get(id);
+  const found = await repository.get(id);
+  const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
   if (!tokenMatches(hostToken, room.hostTokenHash)) throw new Error("无房主权限");
   if (!allHumansConnected(room)) throw new Error("仍有人类席位未入座");
+  if (!allModelsConfigured(room)) throw new Error("仍有模型席位未配置 API");
   const revision = room.revision;
   room.game = startGame(room.game);
   await automate(room);
@@ -202,7 +280,8 @@ function seatIdForToken(room: RoomRecord, seatToken?: string | null): number | n
 }
 
 export async function getRoomView(id: string, seatToken?: string | null, hostToken?: string | null): Promise<RoomViewResponse> {
-  const room = await getRoomRepository().get(id);
+  const found = await getRoomRepository().get(id);
+  const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
   const seatId = seatIdForToken(room, seatToken);
   const isHost = tokenMatches(hostToken, room.hostTokenHash);
@@ -211,6 +290,15 @@ export async function getRoomView(id: string, seatToken?: string | null, hostTok
     view: projectGame(room.game, seatId, isHost && room.game.status === "ended"),
     viewerSeatId: seatId,
     isHost,
+    modelConfigurations: isHost ? modelConfigurationViews(room) : [],
+    automation: {
+      pending: hasAutomatedRequest(room),
+      blocked: isHost
+        ? room.automationBlock
+        : room.automationBlock
+          ? { seatId: room.automationBlock.seatId, message: "模型席位暂时无法继续", createdAt: room.automationBlock.createdAt }
+          : null,
+    },
     modelRuns: isHost ? room.modelRuns.slice(-30) : [],
   };
 }
@@ -222,7 +310,8 @@ export async function submitRoomAction(
   expectedVersion?: number,
 ): Promise<void> {
   const repository = getRoomRepository();
-  const room = await repository.get(id);
+  const found = await repository.get(id);
+  const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
   const seatId = seatIdForToken(room, seatToken);
   if (!seatId) throw new Error("无席位权限");
@@ -234,14 +323,55 @@ export async function submitRoomAction(
   await saveUpdated(room, revision);
 }
 
-export async function advanceRoom(id: string, hostToken: string): Promise<void> {
+export async function advanceRoom(id: string, hostToken: string, force = false): Promise<void> {
   const repository = getRoomRepository();
-  const room = await repository.get(id);
+  const found = await repository.get(id);
+  const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
   if (!tokenMatches(hostToken, room.hostTokenHash)) throw new Error("无房主权限");
+  if (room.automationBlock && !force) return;
   const revision = room.revision;
+  if (force) room.automationBlock = null;
   await automate(room);
   await saveUpdated(room, revision);
+}
+
+export async function configureModelSeat(
+  id: string,
+  hostToken: string,
+  seatId: number,
+  options: ConfigureModelSeatOptions,
+): Promise<void> {
+  const repository = getRoomRepository();
+  const found = await repository.get(id);
+  const room = found ? normalizeRoom(found) : null;
+  if (!room) throw new Error("房间不存在");
+  if (!tokenMatches(hostToken, room.hostTokenHash)) throw new Error("无房主权限");
+  if (room.game.status !== "lobby") throw new Error("开局后不能更换模型配置");
+  const seat = room.game.seats.find((item) => item.id === seatId);
+  if (!seat || seat.controller !== "llm") throw new Error("该席位不是模型玩家");
+  const endpoint = validateProviderConfig(options.provider, options.baseUrl);
+  const existing = credentialFor(room, seatId);
+  const key = options.apiKey?.trim();
+  if (!key && !existing) throw new Error("首次配置必须填写 API Key");
+  if (key && (key.length < 8 || key.length > 1_000 || /[\r\n]/.test(key))) throw new Error("API Key 格式不正确");
+  const model = options.model.trim();
+  if (!model || model.length > 120 || /[\r\n]/.test(model)) throw new Error("模型名称格式不正确");
+  const now = new Date().toISOString();
+  const next: SeatModelCredential = {
+    seatId,
+    provider: endpoint.provider,
+    model,
+    temperature: options.temperature,
+    baseUrl: endpoint.baseUrl,
+    strategy: options.strategy?.trim() || undefined,
+    apiKey: key ? encryptApiKey(key, room.id, seatId) : existing!.apiKey,
+    updatedAt: now,
+  };
+  room.modelCredentials = [...room.modelCredentials.filter((item) => item.seatId !== seatId), next];
+  seat.model = { provider: next.provider, model: next.model, temperature: next.temperature };
+  if (room.automationBlock?.seatId === seatId) room.automationBlock = null;
+  await saveUpdated(room, room.revision);
 }
 
 export async function listPublicRooms(): Promise<RoomSummary[]> {

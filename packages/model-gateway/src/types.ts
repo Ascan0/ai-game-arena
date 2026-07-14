@@ -4,8 +4,15 @@ export interface ModelTurnInput {
   view: GameView;
   request: ActionRequest;
   profile: ModelProfile;
+  credentials: ModelCredentials;
+  strategy?: string;
   seatName: string;
   signal?: AbortSignal;
+}
+
+export interface ModelCredentials {
+  apiKey: string;
+  baseUrl?: string;
 }
 
 export interface ModelUsage {
@@ -24,7 +31,6 @@ export interface ModelTurnResult {
 
 export interface ModelGateway {
   completeTurn(input: ModelTurnInput): Promise<ModelTurnResult>;
-  isConfigured(profile: ModelProfile): boolean;
 }
 
 export interface ProviderResponse {
@@ -34,6 +40,13 @@ export interface ProviderResponse {
 
 export interface ProviderAdapter {
   readonly id: string;
-  isConfigured(): boolean;
-  generate(model: string, system: string, prompt: string, signal?: AbortSignal): Promise<ProviderResponse>;
+  generate(input: {
+    model: string;
+    apiKey: string;
+    baseUrl?: string;
+    temperature?: number;
+    system: string;
+    prompt: string;
+    signal?: AbortSignal;
+  }): Promise<ProviderResponse>;
 }

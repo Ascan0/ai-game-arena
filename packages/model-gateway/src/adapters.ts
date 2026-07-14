@@ -2,8 +2,7 @@ import type { ProviderAdapter, ProviderResponse } from "./types";
 
 async function checkedJson(response: Response): Promise<unknown> {
   if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`模型服务返回 ${response.status}：${body.slice(0, 300)}`);
+    throw new Error(`模型服务返回 HTTP ${response.status}`);
   }
   return response.json();
 }
@@ -26,33 +25,39 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
   readonly id: string;
   constructor(
     id: string,
-    private readonly apiKey: string | undefined,
-    private readonly baseUrl: string,
+    private readonly defaultBaseUrl?: string,
+    private readonly jsonMode = false,
   ) {
     this.id = id;
   }
 
-  isConfigured(): boolean {
-    return Boolean(this.apiKey);
-  }
-
-  async generate(model: string, system: string, prompt: string, signal?: AbortSignal): Promise<ProviderResponse> {
-    if (!this.apiKey) throw new Error(`${this.id} 尚未配置 API Key`);
-    const timer = withTimeout(signal);
+  async generate(input: {
+    model: string;
+    apiKey: string;
+    baseUrl?: string;
+    temperature?: number;
+    system: string;
+    prompt: string;
+    signal?: AbortSignal;
+  }): Promise<ProviderResponse> {
+    const baseUrl = input.baseUrl ?? this.defaultBaseUrl;
+    if (!baseUrl) throw new Error(`${this.id} 尚未配置 API 地址`);
+    const timer = withTimeout(input.signal);
     try {
+      const body: Record<string, unknown> = {
+        model: input.model,
+        temperature: input.temperature ?? 0.7,
+        messages: [
+          { role: "system", content: input.system },
+          { role: "user", content: input.prompt },
+        ],
+      };
+      if (this.jsonMode) body.response_format = { type: "json_object" };
       const data = (await checkedJson(
-        await fetch(`${this.baseUrl.replace(/\/$/, "")}/chat/completions`, {
+        await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
           method: "POST",
-          headers: { Authorization: `Bearer ${this.apiKey}`, "Content-Type": "application/json" },
-          body: JSON.stringify({
-            model,
-            temperature: 0.7,
-            response_format: { type: "json_object" },
-            messages: [
-              { role: "system", content: system },
-              { role: "user", content: prompt },
-            ],
-          }),
+          headers: { Authorization: `Bearer ${input.apiKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
           signal: timer.signal,
         }),
       )) as {
@@ -73,23 +78,31 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
 
 export class AnthropicAdapter implements ProviderAdapter {
   readonly id = "anthropic";
-  constructor(private readonly apiKey: string | undefined) {}
-  isConfigured(): boolean {
-    return Boolean(this.apiKey);
-  }
-  async generate(model: string, system: string, prompt: string, signal?: AbortSignal): Promise<ProviderResponse> {
-    if (!this.apiKey) throw new Error("Anthropic 尚未配置 API Key");
-    const timer = withTimeout(signal);
+  async generate(input: {
+    model: string;
+    apiKey: string;
+    temperature?: number;
+    system: string;
+    prompt: string;
+    signal?: AbortSignal;
+  }): Promise<ProviderResponse> {
+    const timer = withTimeout(input.signal);
     try {
       const data = (await checkedJson(
         await fetch("https://api.anthropic.com/v1/messages", {
           method: "POST",
           headers: {
-            "x-api-key": this.apiKey,
+            "x-api-key": input.apiKey,
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({ model, max_tokens: 700, system, messages: [{ role: "user", content: prompt }] }),
+          body: JSON.stringify({
+            model: input.model,
+            max_tokens: 900,
+            temperature: input.temperature ?? 0.7,
+            system: input.system,
+            messages: [{ role: "user", content: input.prompt }],
+          }),
           signal: timer.signal,
         }),
       )) as {
@@ -107,24 +120,26 @@ export class AnthropicAdapter implements ProviderAdapter {
 
 export class GeminiAdapter implements ProviderAdapter {
   readonly id = "gemini";
-  constructor(private readonly apiKey: string | undefined) {}
-  isConfigured(): boolean {
-    return Boolean(this.apiKey);
-  }
-  async generate(model: string, system: string, prompt: string, signal?: AbortSignal): Promise<ProviderResponse> {
-    if (!this.apiKey) throw new Error("Gemini 尚未配置 API Key");
-    const timer = withTimeout(signal);
+  async generate(input: {
+    model: string;
+    apiKey: string;
+    temperature?: number;
+    system: string;
+    prompt: string;
+    signal?: AbortSignal;
+  }): Promise<ProviderResponse> {
+    const timer = withTimeout(input.signal);
     try {
       const data = (await checkedJson(
         await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.apiKey)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(input.model)}:generateContent?key=${encodeURIComponent(input.apiKey)}`,
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              systemInstruction: { parts: [{ text: system }] },
-              contents: [{ role: "user", parts: [{ text: prompt }] }],
-              generationConfig: { temperature: 0.7, responseMimeType: "application/json" },
+              systemInstruction: { parts: [{ text: input.system }] },
+              contents: [{ role: "user", parts: [{ text: input.prompt }] }],
+              generationConfig: { temperature: input.temperature ?? 0.7, responseMimeType: "application/json" },
             }),
             signal: timer.signal,
           },

@@ -12,7 +12,7 @@ export async function GET(request: Request, context: { params: Promise<{ roomId:
       request.headers.get("x-seat-token"),
       request.headers.get("x-host-token"),
     );
-    return NextResponse.json(response);
+    return NextResponse.json(response, { headers: { "Cache-Control": "no-store, private" } });
   } catch (error) {
     return apiError(error);
   }

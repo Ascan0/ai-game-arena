@@ -9,13 +9,16 @@ const createRoomSchema = z.object({
   name: z.string().trim().min(1).max(50).default("经典狼人杀实验场"),
   hostName: z.string().trim().min(1).max(24).default("房主"),
   humanCount: z.number().int().min(1).max(12).default(1),
-  llmCount: z.number().int().min(0).max(11).default(0),
+  llmCount: z.number().int().min(0).max(11).default(11),
   isPublic: z.boolean().default(true),
   autoStart: z.boolean().default(false),
   seed: z.string().max(100).optional(),
   model: z
     .object({ provider: z.string().min(1).max(40), model: z.string().min(1).max(100), temperature: z.number().min(0).max(2).optional() })
     .optional(),
+}).refine((input) => input.humanCount + input.llmCount === 12, {
+  message: "API 模式下人类与模型席位必须合计 12 席",
+  path: ["llmCount"],
 });
 
 export async function GET() {

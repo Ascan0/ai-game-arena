@@ -11,8 +11,44 @@ export interface ModelRunLog {
   provider: string;
   model: string;
   latencyMs: number;
-  fallback: boolean;
+  status: "success" | "error";
+  createdAt: string;
   error?: string;
+}
+
+export interface EncryptedSecret {
+  version: 1;
+  iv: string;
+  ciphertext: string;
+  authTag: string;
+}
+
+export interface SeatModelCredential {
+  seatId: number;
+  provider: string;
+  model: string;
+  temperature: number;
+  baseUrl?: string;
+  strategy?: string;
+  apiKey: EncryptedSecret;
+  updatedAt: string;
+}
+
+export interface ModelSeatConfiguration {
+  seatId: number;
+  provider: string;
+  model: string;
+  temperature: number;
+  baseUrl?: string;
+  strategy?: string;
+  configured: boolean;
+  updatedAt?: string;
+}
+
+export interface AutomationBlock {
+  seatId: number;
+  message: string;
+  createdAt: string;
 }
 
 export interface RoomRecord {
@@ -23,7 +59,9 @@ export interface RoomRecord {
   hostTokenHash: string;
   access: SeatAccess[];
   game: GameState;
+  modelCredentials: SeatModelCredential[];
   modelRuns: ModelRunLog[];
+  automationBlock: AutomationBlock | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -43,6 +81,11 @@ export interface RoomViewResponse {
   view: GameView;
   viewerSeatId: number | null;
   isHost: boolean;
+  modelConfigurations: ModelSeatConfiguration[];
+  automation: {
+    pending: boolean;
+    blocked: AutomationBlock | null;
+  };
   modelRuns: ModelRunLog[];
 }
 

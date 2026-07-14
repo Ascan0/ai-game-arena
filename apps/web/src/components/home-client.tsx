@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowRight, Bot, BrainCircuit, LoaderCircle, Play, ShieldCheck, Users } from "lucide-react";
+import { ArrowRight, Bot, BrainCircuit, LoaderCircle, Play, ShieldCheck, Sparkles, Users } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 
@@ -49,9 +49,9 @@ export function HomeClient() {
           name: "一人即开的模型圆桌",
           hostName: "人类观察员",
           humanCount: 1,
-          llmCount: 4,
+          llmCount: 11,
           isPublic: true,
-          autoStart: true,
+          autoStart: false,
         }),
       });
       const data = await response.json();
@@ -76,7 +76,7 @@ export function HomeClient() {
           <div className="hero-actions">
             <button className="primary-action" onClick={quickStart} disabled={starting}>
               {starting ? <LoaderCircle className="spin" size={18} /> : <Play size={17} fill="currentColor" />}
-              {starting ? "正在开桌…" : "立即试玩"}
+              {starting ? "正在开桌…" : "创建 API 牌桌"}
             </button>
             <Link className="text-action" href="/rooms/new">配置一场牌局 <ArrowRight size={16} /></Link>
           </div>
@@ -92,7 +92,7 @@ export function HomeClient() {
           <div className="orbit-glow" />
           {Array.from({ length: 12 }, (_, index) => (
             <div className={`orbit-seat ${index === 0 ? "human" : ""}`} style={{ "--i": index } as React.CSSProperties} key={index}>
-              <span>{index === 0 ? <Users size={16} /> : <Bot size={16} />}</span>
+              <span>{index === 0 ? <Users size={16} /> : <Sparkles size={16} />}</span>
               <small>{String(index + 1).padStart(2, "0")}</small>
             </div>
           ))}
@@ -107,9 +107,9 @@ export function HomeClient() {
       </section>
 
       <section className="principle-strip">
-        <div><span>01</span><strong>同桌异构</strong><p>人类、规则 Bot 与多家模型自由混编。</p></div>
+        <div><span>01</span><strong>逐席接入</strong><p>每个 AI 席位可使用不同厂商、模型与独立密钥。</p></div>
         <div><span>02</span><strong>裁决确定</strong><p>模型只提动作，胜负由纯规则引擎决定。</p></div>
-        <div><span>03</span><strong>过程可查</strong><p>发言、票型、技能与降级均留下事件记录。</p></div>
+        <div><span>03</span><strong>失败不换人</strong><p>调用异常会暂停并告知房主，绝不静默换成预设回答。</p></div>
       </section>
 
       <section className="live-section" id="live">

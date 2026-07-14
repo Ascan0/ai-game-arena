@@ -1,20 +1,24 @@
 "use client";
 
+import { MODEL_PROVIDERS } from "@/lib/model-providers";
 import type { ActionRequest, GameAction, GameEvent, GameView, Role } from "@ai-arena/game-core";
 import {
   Activity,
+  AlertTriangle,
   ArrowLeft,
   Bot,
   Check,
   Copy,
   Crown,
   Eye,
+  KeyRound,
   LoaderCircle,
   LogIn,
   Moon,
   Play,
   RefreshCw,
   Shield,
+  Settings2,
   Skull,
   Sparkles,
   Sun,
@@ -22,7 +26,7 @@ import {
   Users,
 } from "lucide-react";
 import Link from "next/link";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 interface RoomSummary {
   id: string;
@@ -38,7 +42,23 @@ interface RoomResponse {
   view: GameView;
   viewerSeatId: number | null;
   isHost: boolean;
-  modelRuns: Array<{ seatId: number; provider: string; model: string; fallback: boolean; error?: string }>;
+  modelConfigurations: ModelConfiguration[];
+  automation: {
+    pending: boolean;
+    blocked: { seatId: number; message: string; createdAt: string } | null;
+  };
+  modelRuns: Array<{ seatId: number; provider: string; model: string; status: "success" | "error"; error?: string }>;
+}
+
+interface ModelConfiguration {
+  seatId: number;
+  provider: string;
+  model: string;
+  temperature: number;
+  baseUrl?: string;
+  strategy?: string;
+  configured: boolean;
+  updatedAt?: string;
 }
 
 const ROLE_LABELS: Record<Role, string> = {
@@ -70,7 +90,7 @@ const PHASE_LABELS: Record<GameView["phase"], string> = {
 };
 
 function controllerLabel(controller: string) {
-  return controller === "human" ? "人类" : controller === "llm" ? "模型" : "Bot";
+  return controller === "human" ? "人类" : controller === "llm" ? "大模型" : "规则 Bot";
 }
 
 function controllerIcon(controller: string) {
@@ -88,6 +108,8 @@ export function GameRoom({ roomId }: { roomId: string }) {
   const [inviteToken, setInviteToken] = useState("");
   const [hydrated, setHydrated] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [autoAdvancing, setAutoAdvancing] = useState(false);
+  const autoAdvanceRef = useRef(false);
   const [error, setError] = useState("");
   const [speech, setSpeech] = useState("");
   const [selectedTarget, setSelectedTarget] = useState<number | null>(null);
@@ -126,6 +148,36 @@ export function GameRoom({ roomId }: { roomId: string }) {
       window.clearInterval(timer);
     };
   }, [refresh]);
+
+  useEffect(() => {
+    const automationBlockedAt = data?.automation.blocked?.createdAt;
+    if (!data?.isHost || data.view.status !== "playing" || !data.automation.pending || automationBlockedAt || autoAdvanceRef.current) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      autoAdvanceRef.current = true;
+      setAutoAdvancing(true);
+      try {
+        const response = await fetch(`/api/rooms/${roomId}/advance`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-host-token": hostToken },
+          body: JSON.stringify({ force: false }),
+          signal: controller.signal,
+        });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error ?? "模型推进失败");
+        await refresh();
+      } catch (cause) {
+        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "模型推进失败");
+      } finally {
+        autoAdvanceRef.current = false;
+        if (!controller.signal.aborted) setAutoAdvancing(false);
+      }
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [data?.isHost, data?.view.status, data?.view.version, data?.automation.pending, data?.automation.blocked?.createdAt, hostToken, refresh, roomId]);
 
   const ownSeat = useMemo(
     () => data?.view.seats.find((seat) => seat.id === data.viewerSeatId) ?? null,
@@ -183,6 +235,35 @@ export function GameRoom({ roomId }: { roomId: string }) {
     await post("actions", { action, expectedVersion: data?.view.version }, true);
   }
 
+  async function saveModelConfiguration(seatIds: number[], input: {
+    provider: string;
+    model: string;
+    apiKey?: string;
+    baseUrl?: string;
+    temperature: number;
+    strategy?: string;
+  }) {
+    setBusy(true);
+    setError("");
+    try {
+      for (const seatId of seatIds) {
+        const response = await fetch(`/api/rooms/${roomId}/models/${seatId}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json", "x-host-token": hostToken },
+          body: JSON.stringify(input),
+        });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error ?? `保存 ${seatId} 号模型失败`);
+      }
+      await refresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "保存模型配置失败");
+      throw cause;
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function actionWithTarget(request: ActionRequest, targetId: number | null): GameAction | null {
     switch (request.type) {
       case "wolf_vote": return { type: request.type, seatId: request.seatId, targetId };
@@ -226,6 +307,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
 
   if (data.view.status === "lobby") {
     const storedInvites = hostToken ? JSON.parse(localStorage.getItem(`arena:${roomId}:invites`) ?? "[]") as Array<{ seatId: number; inviteToken: string }> : [];
+    const modelsReady = data.modelConfigurations.every((configuration) => configuration.configured);
     return (
       <main className="lobby-shell">
         <header className="room-topbar">
@@ -237,8 +319,8 @@ export function GameRoom({ roomId }: { roomId: string }) {
           <section className="lobby-heading">
             <span className="eyebrow"><span /> ASSEMBLING TABLE</span>
             <h1>等待所有人<br /><em>围桌而坐</em></h1>
-            <p>{data.room.occupiedHumans}/{data.room.totalHumans} 名人类已入座。模型与规则 Bot 无需等待。</p>
-            {data.isHost && <button className="primary-action" disabled={busy || data.room.occupiedHumans < data.room.totalHumans} onClick={() => post("start")}>
+            <p>{data.room.occupiedHumans}/{data.room.totalHumans} 名人类已入座，{data.modelConfigurations.filter((item) => item.configured).length}/{data.modelConfigurations.length} 个模型 API 已就绪。</p>
+            {data.isHost && <button className="primary-action" disabled={busy || data.room.occupiedHumans < data.room.totalHumans || !modelsReady} onClick={() => post("start")}>
               {busy ? <LoaderCircle className="spin" size={17} /> : <Play size={17} fill="currentColor" />} 开始发牌
             </button>}
             {!data.isHost && <div className="waiting-note"><LoaderCircle className="spin" size={16} /> 等待房主开始牌局</div>}
@@ -247,15 +329,23 @@ export function GameRoom({ roomId }: { roomId: string }) {
           <section className="lobby-seats">
             {data.view.seats.map((seat) => {
               const invite = storedInvites.find((item) => item.seatId === seat.id);
-              return <div className={`lobby-seat ${seat.connected ? "occupied" : ""}`} key={seat.id}>
+              const modelConfiguration = data.modelConfigurations.find((item) => item.seatId === seat.id);
+              const ready = seat.controller === "llm" ? modelConfiguration?.configured : seat.connected;
+              return <div className={`lobby-seat ${ready ? "occupied" : ""}`} key={seat.id}>
                 <span className="seat-index">{String(seat.id).padStart(2, "0")}</span>
                 <span className="seat-controller">{controllerIcon(seat.controller)}</span>
-                <div><strong>{seat.name}</strong><small>{controllerLabel(seat.controller)} · {seat.connected ? "已就绪" : "等待加入"}</small></div>
+                <div><strong>{seat.name}</strong><small>{controllerLabel(seat.controller)} · {seat.controller === "llm" ? (ready ? `${modelConfiguration?.provider} / ${modelConfiguration?.model}` : "等待 API 配置") : (seat.connected ? "已就绪" : "等待加入")}</small></div>
                 {invite && <button aria-label={`复制 ${seat.id} 号邀请`} onClick={() => copyInvite(seat.id, invite.inviteToken)}>{copied === seat.id ? <Check size={15} /> : <Copy size={15} />}</button>}
-                {seat.connected && <Check size={15} className="ready-check" />}
+                {ready && <Check size={15} className="ready-check" />}
               </div>;
             })}
           </section>
+          {data.isHost && data.modelConfigurations.length > 0 && <ModelSetupPanel
+            configurations={data.modelConfigurations}
+            seats={data.view.seats}
+            busy={busy}
+            onSave={saveModelConfiguration}
+          />}
         </div>
       </main>
     );
@@ -267,7 +357,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
         <Link href="/"><ArrowLeft size={17} /></Link>
         <div className="game-title"><strong>{data.room.name}</strong><span>ROOM {roomId}</span></div>
         <div className="phase-chip">{data.view.phase.startsWith("night") ? <Moon size={15} /> : <Sun size={15} />} 第 {data.view.day} {data.view.phase.startsWith("night") ? "夜" : "天"} · {PHASE_LABELS[data.view.phase]}</div>
-        <div className="topbar-right"><span><Activity size={14} /> V{data.view.version}</span><span className="connection-pill"><i /> LIVE</span></div>
+        <div className="topbar-right"><span><Activity size={14} /> {autoAdvancing ? "模型思考中" : `V${data.view.version}`}</span><span className="connection-pill"><i /> LIVE</span></div>
       </header>
 
       <div className="game-layout">
@@ -313,7 +403,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
         </section>
 
         <aside className="chronicle-panel">
-          <div className="panel-heading"><div><span className="panel-kicker">CHRONICLE</span><strong>公开纪事</strong></div><button onClick={() => void refresh()} aria-label="刷新"><RefreshCw size={15} /></button></div>
+          <div className="panel-heading"><div><span className="panel-kicker">CHRONICLE</span><strong>可见纪事</strong></div><button onClick={() => void refresh()} aria-label="刷新"><RefreshCw size={15} /></button></div>
           <div className="event-stream">
             {data.view.events.toReversed().slice(0, 32).map((event) => (
               <div className={`event-line event-${event.type}`} key={event.id}>
@@ -337,9 +427,112 @@ export function GameRoom({ roomId }: { roomId: string }) {
         makeTargetAction={actionWithTarget}
       />
 
+      {data.automation.blocked && <div className="automation-blocked" role="alert">
+        <AlertTriangle size={17} />
+        <div><strong>{String(data.automation.blocked.seatId).padStart(2, "0")} 号模型调用已暂停</strong><span>{data.automation.blocked.message}</span></div>
+        {data.isHost && <button disabled={busy} onClick={() => post("advance", { force: true })}><RefreshCw size={14} /> 重试本回合</button>}
+      </div>}
+
       {error && <div className="game-error" role="alert">{error}</div>}
       {data.view.status === "ended" && <div className="result-banner"><small>FINAL VERDICT</small><strong>{data.view.winner === "good" ? "好人胜利" : data.view.winner === "wolves" ? "狼人胜利" : "平局"}</strong><span>{data.view.winningReason}</span><Link href="/rooms/new">再开一局</Link></div>}
     </main>
+  );
+}
+
+function ModelSetupPanel({
+  configurations,
+  seats,
+  busy,
+  onSave,
+}: {
+  configurations: ModelConfiguration[];
+  seats: GameView["seats"];
+  busy: boolean;
+  onSave: (seatIds: number[], input: {
+    provider: string;
+    model: string;
+    apiKey?: string;
+    baseUrl?: string;
+    temperature: number;
+    strategy?: string;
+  }) => Promise<void>;
+}) {
+  const [activeSeatId, setActiveSeatId] = useState(() => configurations.find((item) => !item.configured)?.seatId ?? configurations[0]?.seatId ?? 1);
+  const active = configurations.find((item) => item.seatId === activeSeatId) ?? configurations[0];
+  const [provider, setProvider] = useState(active?.provider ?? "openai");
+  const [model, setModel] = useState(active?.model ?? "gpt-4.1-mini");
+  const [apiKey, setApiKey] = useState("");
+  const [baseUrl, setBaseUrl] = useState(active?.baseUrl ?? "");
+  const [temperature, setTemperature] = useState(active?.temperature ?? 0.7);
+  const [strategy, setStrategy] = useState(active?.strategy ?? "");
+  const [copyToUnconfigured, setCopyToUnconfigured] = useState(false);
+
+  function selectSeat(seatId: number) {
+    const next = configurations.find((item) => item.seatId === seatId);
+    if (!next) return;
+    setActiveSeatId(seatId);
+    setProvider(next.provider);
+    setModel(next.model);
+    setApiKey("");
+    setBaseUrl(next.baseUrl ?? "");
+    setTemperature(next.temperature);
+    setStrategy(next.strategy ?? "");
+    setCopyToUnconfigured(false);
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const targets = copyToUnconfigured
+      ? configurations.filter((item) => !item.configured || item.seatId === activeSeatId).map((item) => item.seatId)
+      : [activeSeatId];
+    await onSave(targets, {
+      provider,
+      model,
+      apiKey: apiKey || undefined,
+      baseUrl: provider === "compatible" ? baseUrl : undefined,
+      temperature,
+      strategy: strategy || undefined,
+    });
+    setApiKey("");
+    setCopyToUnconfigured(false);
+  }
+
+  if (!active) return null;
+  const seat = seats.find((item) => item.id === activeSeatId);
+  return (
+    <section className="model-setup-panel">
+      <div className="model-setup-heading">
+        <div><span className="panel-kicker">MODEL CREDENTIALS</span><h2><KeyRound size={19} /> 按席位接入大模型 API</h2></div>
+        <p>密钥经 HTTPS 提交后只在服务端加密保存，不会回传浏览器，也不会进入提示词或对局日志。</p>
+      </div>
+      <div className="model-seat-tabs">
+        {configurations.map((configuration) => <button
+          type="button"
+          className={`${configuration.seatId === activeSeatId ? "active" : ""} ${configuration.configured ? "configured" : ""}`}
+          onClick={() => selectSeat(configuration.seatId)}
+          key={configuration.seatId}
+        >
+          <span>{String(configuration.seatId).padStart(2, "0")}</span>
+          {configuration.configured ? <Check size={13} /> : <Settings2 size={13} />}
+        </button>)}
+      </div>
+      <form className="model-seat-form" onSubmit={submit}>
+        <div className="model-form-title"><strong>{String(activeSeatId).padStart(2, "0")} 号 · {seat?.name}</strong><span>{active.configured ? "已配置，留空密钥可保持原值" : "尚未配置"}</span></div>
+        <label><span>API 提供商</span><select value={provider} onChange={(event) => {
+          const next = event.target.value;
+          setProvider(next);
+          setModel(MODEL_PROVIDERS.find((item) => item.id === next)?.defaultModel ?? "");
+        }}>{MODEL_PROVIDERS.map((item) => <option value={item.id} key={item.id}>{item.label}</option>)}</select></label>
+        <label><span>模型 ID</span><input value={model} onChange={(event) => setModel(event.target.value)} maxLength={120} required /></label>
+        <label><span>API Key</span><input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={active.configured ? "••••••••（留空保持原值）" : "仅本次提交使用"} maxLength={1000} required={!active.configured || copyToUnconfigured} autoComplete="off" spellCheck={false} /></label>
+        {provider === "compatible" && <label><span>兼容 API Base URL</span><input type="url" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://your-allowed-host.example/v1" maxLength={300} required /></label>}
+        <label><span>温度 · {temperature.toFixed(1)}</span><input type="range" min="0" max="2" step="0.1" value={temperature} onChange={(event) => setTemperature(Number(event.target.value))} /></label>
+        <label className="strategy-field"><span>策略偏好（可选）</span><textarea value={strategy} onChange={(event) => setStrategy(event.target.value)} placeholder="例如：发言简洁、重视票型；不得覆盖规则和信息边界。" maxLength={600} /></label>
+        <label className="copy-model-config"><input type="checkbox" checked={copyToUnconfigured} onChange={(event) => setCopyToUnconfigured(event.target.checked)} /><span>将这套配置复制到全部未配置模型席位</span></label>
+        <button className="save-model-config" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <KeyRound size={16} />} 加密保存</button>
+      </form>
+      <p className="model-privacy-note"><AlertTriangle size={14} /> 开局后，参与者的公开发言会作为游戏观察发送给相应模型提供商；请勿在发言中提交密码、密钥或个人敏感信息。</p>
+    </section>
   );
 }
 
