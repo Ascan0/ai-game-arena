@@ -1,0 +1,10 @@
+node_modules/
+.pnpm-store/
+.next/
+apps/web/.next/
+.env
+.env.local
+*.log
+.DS_Store
+playwright-report/
+test-results/

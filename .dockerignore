@@ -1,0 +1,12 @@
+.git
+.next
+apps/web/.next
+node_modules
+**/node_modules
+.pnpm-store
+.env
+.env.local
+*.log
+docs/qa
+test-results
+playwright-report

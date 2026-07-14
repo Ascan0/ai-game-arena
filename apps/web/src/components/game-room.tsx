@@ -1,0 +1,390 @@
+"use client";
+
+import type { ActionRequest, GameAction, GameEvent, GameView, Role } from "@ai-arena/game-core";
+import {
+  Activity,
+  ArrowLeft,
+  Bot,
+  Check,
+  Copy,
+  Crown,
+  Eye,
+  LoaderCircle,
+  LogIn,
+  Moon,
+  Play,
+  RefreshCw,
+  Shield,
+  Skull,
+  Sparkles,
+  Sun,
+  User,
+  Users,
+} from "lucide-react";
+import Link from "next/link";
+import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+
+interface RoomSummary {
+  id: string;
+  name: string;
+  status: GameView["status"];
+  day: number;
+  occupiedHumans: number;
+  totalHumans: number;
+}
+
+interface RoomResponse {
+  room: RoomSummary;
+  view: GameView;
+  viewerSeatId: number | null;
+  isHost: boolean;
+  modelRuns: Array<{ seatId: number; provider: string; model: string; fallback: boolean; error?: string }>;
+}
+
+const ROLE_LABELS: Record<Role, string> = {
+  wolf: "狼人",
+  villager: "村民",
+  seer: "预言家",
+  witch: "女巫",
+  hunter: "猎人",
+  fool: "白痴",
+};
+
+const PHASE_LABELS: Record<GameView["phase"], string> = {
+  lobby: "等待入座",
+  night_wolf_vote: "狼人行动",
+  night_seer: "预言家查验",
+  night_witch: "女巫行动",
+  sheriff_nomination: "警长竞选报名",
+  sheriff_speech: "警上发言",
+  sheriff_vote: "警长投票",
+  dawn: "天亮结算",
+  last_words: "遗言",
+  day_speech: "轮流发言",
+  day_vote: "放逐投票",
+  day_pk_speech: "PK 发言",
+  day_pk_vote: "PK 投票",
+  hunter_shot: "猎人开枪",
+  badge_transfer: "警徽移交",
+  ended: "牌局结束",
+};
+
+function controllerLabel(controller: string) {
+  return controller === "human" ? "人类" : controller === "llm" ? "模型" : "Bot";
+}
+
+function controllerIcon(controller: string) {
+  return controller === "human" ? <User size={13} /> : controller === "llm" ? <Sparkles size={13} /> : <Bot size={13} />;
+}
+
+function latestPublicSpeech(events: GameEvent[], seatId: number): string | null {
+  return events.toReversed().find((event) => event.type === "speech" && event.seatId === seatId)?.message ?? null;
+}
+
+export function GameRoom({ roomId }: { roomId: string }) {
+  const [data, setData] = useState<RoomResponse | null>(null);
+  const [seatToken, setSeatToken] = useState("");
+  const [hostToken, setHostToken] = useState("");
+  const [inviteToken, setInviteToken] = useState("");
+  const [hydrated, setHydrated] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [speech, setSpeech] = useState("");
+  const [selectedTarget, setSelectedTarget] = useState<number | null>(null);
+  const [copied, setCopied] = useState<number | null>(null);
+
+  useEffect(() => {
+    queueMicrotask(() => {
+      setSeatToken(localStorage.getItem(`arena:${roomId}:seat`) ?? "");
+      setHostToken(localStorage.getItem(`arena:${roomId}:host`) ?? "");
+      setInviteToken(new URLSearchParams(window.location.search).get("invite") ?? "");
+      setHydrated(true);
+    });
+  }, [roomId]);
+
+  const refresh = useCallback(async () => {
+    if (!hydrated) return;
+    try {
+      const response = await fetch(`/api/rooms/${roomId}`, {
+        cache: "no-store",
+        headers: { ...(seatToken ? { "x-seat-token": seatToken } : {}), ...(hostToken ? { "x-host-token": hostToken } : {}) },
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error ?? "读取牌局失败");
+      setData(body);
+      setError("");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "读取牌局失败");
+    }
+  }, [hostToken, hydrated, roomId, seatToken]);
+
+  useEffect(() => {
+    const initial = window.setTimeout(() => void refresh(), 0);
+    const timer = window.setInterval(() => void refresh(), 1800);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
+    };
+  }, [refresh]);
+
+  const ownSeat = useMemo(
+    () => data?.view.seats.find((seat) => seat.id === data.viewerSeatId) ?? null,
+    [data],
+  );
+
+  async function join(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    const playerName = String(new FormData(event.currentTarget).get("playerName") ?? "");
+    try {
+      const response = await fetch(`/api/rooms/${roomId}/join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ inviteToken, playerName }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error ?? "入座失败");
+      localStorage.setItem(`arena:${roomId}:seat`, body.seatToken);
+      setSeatToken(body.seatToken);
+      setInviteToken("");
+      window.history.replaceState({}, "", `/rooms/${roomId}`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "入座失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function post(path: string, body?: unknown, useSeat = false) {
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch(`/api/rooms/${roomId}/${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(useSeat ? { "x-seat-token": seatToken } : { "x-host-token": hostToken }),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error ?? "操作失败");
+      setSelectedTarget(null);
+      setSpeech("");
+      await refresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "操作失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitAction(action: GameAction) {
+    await post("actions", { action, expectedVersion: data?.view.version }, true);
+  }
+
+  function actionWithTarget(request: ActionRequest, targetId: number | null): GameAction | null {
+    switch (request.type) {
+      case "wolf_vote": return { type: request.type, seatId: request.seatId, targetId };
+      case "seer_check": return { type: request.type, seatId: request.seatId, targetId };
+      case "sheriff_vote": return { type: request.type, seatId: request.seatId, targetId };
+      case "vote": return { type: request.type, seatId: request.seatId, targetId };
+      case "hunter_shoot": return { type: request.type, seatId: request.seatId, targetId };
+      case "badge_transfer": return { type: request.type, seatId: request.seatId, targetId };
+      default: return null;
+    }
+  }
+
+  function copyInvite(seatId: number, token: string) {
+    const url = `${window.location.origin}/rooms/${roomId}?invite=${encodeURIComponent(token)}`;
+    void navigator.clipboard.writeText(url);
+    setCopied(seatId);
+    window.setTimeout(() => setCopied(null), 1400);
+  }
+
+  if (!hydrated || !data) {
+    return <main className="room-loading"><LoaderCircle className="spin" /><span>{error || "正在进入圆桌…"}</span></main>;
+  }
+
+  if (inviteToken && !seatToken) {
+    return (
+      <main className="join-shell">
+        <div className="join-card">
+          <span className="join-emblem"><Users size={26} /></span>
+          <small>ROOM {roomId}</small>
+          <h1>你收到一张<br />圆桌邀请函</h1>
+          <p>加入「{data.room.name}」，身份会在房主开始牌局后私密发放。</p>
+          <form onSubmit={join}>
+            <label>玩家名称<input name="playerName" placeholder="输入你的桌面昵称" maxLength={24} required autoFocus /></label>
+            <button disabled={busy}>{busy ? <LoaderCircle className="spin" size={17} /> : <LogIn size={17} />} 确认入座</button>
+          </form>
+          {error && <p className="inline-error">{error}</p>}
+        </div>
+      </main>
+    );
+  }
+
+  if (data.view.status === "lobby") {
+    const storedInvites = hostToken ? JSON.parse(localStorage.getItem(`arena:${roomId}:invites`) ?? "[]") as Array<{ seatId: number; inviteToken: string }> : [];
+    return (
+      <main className="lobby-shell">
+        <header className="room-topbar">
+          <Link href="/"><ArrowLeft size={17} /> 大厅</Link>
+          <div><strong>{data.room.name}</strong><span>ROOM {roomId}</span></div>
+          <span className="connection-pill"><i /> 已连接</span>
+        </header>
+        <div className="lobby-layout">
+          <section className="lobby-heading">
+            <span className="eyebrow"><span /> ASSEMBLING TABLE</span>
+            <h1>等待所有人<br /><em>围桌而坐</em></h1>
+            <p>{data.room.occupiedHumans}/{data.room.totalHumans} 名人类已入座。模型与规则 Bot 无需等待。</p>
+            {data.isHost && <button className="primary-action" disabled={busy || data.room.occupiedHumans < data.room.totalHumans} onClick={() => post("start")}>
+              {busy ? <LoaderCircle className="spin" size={17} /> : <Play size={17} fill="currentColor" />} 开始发牌
+            </button>}
+            {!data.isHost && <div className="waiting-note"><LoaderCircle className="spin" size={16} /> 等待房主开始牌局</div>}
+            {error && <p className="inline-error">{error}</p>}
+          </section>
+          <section className="lobby-seats">
+            {data.view.seats.map((seat) => {
+              const invite = storedInvites.find((item) => item.seatId === seat.id);
+              return <div className={`lobby-seat ${seat.connected ? "occupied" : ""}`} key={seat.id}>
+                <span className="seat-index">{String(seat.id).padStart(2, "0")}</span>
+                <span className="seat-controller">{controllerIcon(seat.controller)}</span>
+                <div><strong>{seat.name}</strong><small>{controllerLabel(seat.controller)} · {seat.connected ? "已就绪" : "等待加入"}</small></div>
+                {invite && <button aria-label={`复制 ${seat.id} 号邀请`} onClick={() => copyInvite(seat.id, invite.inviteToken)}>{copied === seat.id ? <Check size={15} /> : <Copy size={15} />}</button>}
+                {seat.connected && <Check size={15} className="ready-check" />}
+              </div>;
+            })}
+          </section>
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <main className={`game-shell ${data.view.phase.startsWith("night") ? "night" : "day"}`}>
+      <header className="game-topbar">
+        <Link href="/"><ArrowLeft size={17} /></Link>
+        <div className="game-title"><strong>{data.room.name}</strong><span>ROOM {roomId}</span></div>
+        <div className="phase-chip">{data.view.phase.startsWith("night") ? <Moon size={15} /> : <Sun size={15} />} 第 {data.view.day} {data.view.phase.startsWith("night") ? "夜" : "天"} · {PHASE_LABELS[data.view.phase]}</div>
+        <div className="topbar-right"><span><Activity size={14} /> V{data.view.version}</span><span className="connection-pill"><i /> LIVE</span></div>
+      </header>
+
+      <div className="game-layout">
+        <aside className="identity-panel">
+          <span className="panel-kicker">PRIVATE VIEW</span>
+          <div className={`role-seal role-${ownSeat?.role ?? "unknown"}`}>
+            {ownSeat?.role === "wolf" ? <Skull size={26} /> : ownSeat?.role === "seer" ? <Eye size={26} /> : <Shield size={26} />}
+          </div>
+          <small>你的身份</small>
+          <h2>{ownSeat?.role ? ROLE_LABELS[ownSeat.role] : "观战者"}</h2>
+          <p>{ownSeat ? `${String(ownSeat.id).padStart(2, "0")} 号席 · ${ownSeat.name}` : "仅可查看公开信息"}</p>
+          <div className="private-facts">
+            {data.view.privateFacts.map((fact) => <div key={fact}><span />{fact}</div>)}
+          </div>
+          <div className="rule-mini"><strong>胜利条件</strong><span>狼人屠民或屠神；好人放逐全部狼人。</span></div>
+        </aside>
+
+        <section className="council-stage">
+          <div className="table-aura" />
+          <div className="council-table">
+            {data.view.seats.map((seat, index) => {
+              const current = data.view.actionRequest?.seatId === seat.id;
+              const recent = latestPublicSpeech(data.view.events, seat.id);
+              return (
+                <div className={`table-seat ${!seat.alive ? "dead" : ""} ${current ? "current" : ""}`} style={{ "--angle": `${index * 30}deg` } as React.CSSProperties} key={seat.id}>
+                  <div className="seat-inner">
+                    {current && <span className="turn-marker">行动</span>}
+                    <span className="avatar">{controllerIcon(seat.controller)}</span>
+                    <div><strong>{String(seat.id).padStart(2, "0")} · {seat.name}</strong><small>{seat.role ? ROLE_LABELS[seat.role] : controllerLabel(seat.controller)} {seat.sheriff ? "· 警长" : ""}</small></div>
+                    {seat.sheriff && <Crown size={14} className="sheriff-crown" />}
+                    {!seat.alive && <Skull size={14} className="death-mark" />}
+                    {recent && <span className="seat-speech">{recent.slice(0, 28)}{recent.length > 28 ? "…" : ""}</span>}
+                  </div>
+                </div>
+              );
+            })}
+            <div className="table-center">
+              <small>{data.view.phase.startsWith("night") ? "NIGHT" : "DAY"}</small>
+              <strong>{String(data.view.day).padStart(2, "0")}</strong>
+              <span>{PHASE_LABELS[data.view.phase]}</span>
+            </div>
+          </div>
+        </section>
+
+        <aside className="chronicle-panel">
+          <div className="panel-heading"><div><span className="panel-kicker">CHRONICLE</span><strong>公开纪事</strong></div><button onClick={() => void refresh()} aria-label="刷新"><RefreshCw size={15} /></button></div>
+          <div className="event-stream">
+            {data.view.events.toReversed().slice(0, 32).map((event) => (
+              <div className={`event-line event-${event.type}`} key={event.id}>
+                <span>{event.sequence}</span>
+                <div><small>第 {event.day} 天 · {PHASE_LABELS[event.phase]}</small><p>{event.seatId ? <b>{String(event.seatId).padStart(2, "0")}号 </b> : null}{event.message}</p></div>
+              </div>
+            ))}
+          </div>
+        </aside>
+      </div>
+
+      <ActionDock
+        request={data.view.actionRequest}
+        view={data.view}
+        busy={busy}
+        speech={speech}
+        setSpeech={setSpeech}
+        selectedTarget={selectedTarget}
+        setSelectedTarget={setSelectedTarget}
+        submit={submitAction}
+        makeTargetAction={actionWithTarget}
+      />
+
+      {error && <div className="game-error" role="alert">{error}</div>}
+      {data.view.status === "ended" && <div className="result-banner"><small>FINAL VERDICT</small><strong>{data.view.winner === "good" ? "好人胜利" : data.view.winner === "wolves" ? "狼人胜利" : "平局"}</strong><span>{data.view.winningReason}</span><Link href="/rooms/new">再开一局</Link></div>}
+    </main>
+  );
+}
+
+function ActionDock({
+  request,
+  view,
+  busy,
+  speech,
+  setSpeech,
+  selectedTarget,
+  setSelectedTarget,
+  submit,
+  makeTargetAction,
+}: {
+  request: ActionRequest | null;
+  view: GameView;
+  busy: boolean;
+  speech: string;
+  setSpeech: (value: string) => void;
+  selectedTarget: number | null;
+  setSelectedTarget: (value: number | null) => void;
+  submit: (action: GameAction) => Promise<void>;
+  makeTargetAction: (request: ActionRequest, target: number | null) => GameAction | null;
+}) {
+  if (view.status === "ended") return null;
+  if (!request) return <div className="action-dock waiting"><LoaderCircle className="spin" size={17} /><div><strong>等待其他席位完成行动</strong><span>页面会自动同步最新裁决。</span></div></div>;
+
+  const targetSeats = request.allowedTargets.map((id) => view.seats.find((seat) => seat.id === id)!).filter(Boolean);
+  if (request.type === "sheriff_nominate") {
+    return <div className="action-dock"><div className="action-copy"><small>YOUR TURN</small><strong>{request.prompt}</strong></div><div className="binary-actions"><button onClick={() => submit({ type: "sheriff_nominate", seatId: request.seatId, run: false })}>不上警</button><button className="accent" onClick={() => submit({ type: "sheriff_nominate", seatId: request.seatId, run: true })}>竞选警长</button></div></div>;
+  }
+  if (request.type === "speak") {
+    const self = view.seats.find((seat) => seat.id === request.seatId);
+    return <div className="action-dock speech-dock"><div className="action-copy"><small>YOUR TURN</small><strong>{request.prompt}</strong></div><textarea value={speech} onChange={(event) => setSpeech(event.target.value)} placeholder="给出判断、证据或辩护…" maxLength={800} /><button disabled={busy} onClick={() => submit({ type: "speak", seatId: request.seatId, text: speech })}>结束发言</button>{self?.role === "wolf" && <button className="danger-text" onClick={() => submit({ type: "speak", seatId: request.seatId, text: speech, selfDestruct: true })}>自爆</button>}</div>;
+  }
+  if (request.type === "witch_action") {
+    return <div className="action-dock witch-dock"><div className="action-copy"><small>YOUR TURN</small><strong>{request.prompt}</strong></div><button onClick={() => submit({ type: "witch_action", seatId: request.seatId, choice: "save" })}>使用解药</button><select value={selectedTarget ?? ""} onChange={(event) => setSelectedTarget(event.target.value ? Number(event.target.value) : null)}><option value="">选择毒药目标</option>{targetSeats.map((seat) => <option value={seat.id} key={seat.id}>{String(seat.id).padStart(2, "0")} · {seat.name}</option>)}</select><button disabled={!selectedTarget} onClick={() => submit({ type: "witch_action", seatId: request.seatId, choice: "poison", targetId: selectedTarget })}>使用毒药</button><button className="quiet" onClick={() => submit({ type: "witch_action", seatId: request.seatId, choice: "pass" })}>不用药</button></div>;
+  }
+
+  return (
+    <div className="action-dock target-dock">
+      <div className="action-copy"><small>YOUR TURN</small><strong>{request.prompt}</strong></div>
+      <div className="target-scroll">{targetSeats.map((seat) => <button className={selectedTarget === seat.id ? "selected" : ""} onClick={() => setSelectedTarget(seat.id)} key={seat.id}><span>{String(seat.id).padStart(2, "0")}</span>{seat.name}</button>)}</div>
+      {request.canPass && <button className="quiet" onClick={() => { const action = makeTargetAction(request, null); if (action) void submit(action); }}>弃权</button>}
+      <button className="confirm-target" disabled={busy || selectedTarget === null} onClick={() => { const action = makeTargetAction(request, selectedTarget); if (action) void submit(action); }}>{busy ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />} 确认</button>
+    </div>
+  );
+}
