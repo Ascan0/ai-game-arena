@@ -23,5 +23,6 @@ ENV NEXT_TELEMETRY_DISABLED=1
 ENV PORT=7860
 ENV HOSTNAME=0.0.0.0
 COPY --from=builder /app /app
+WORKDIR /app/apps/web
 EXPOSE 7860
-CMD ["pnpm", "--filter", "@ai-arena/web", "exec", "next", "start", "-H", "0.0.0.0", "-p", "7860"]
+CMD ["node", "node_modules/next/dist/bin/next", "start", "-H", "0.0.0.0", "-p", "7860"]
