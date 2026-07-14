@@ -1,3 +1,18 @@
+---
+domain:
+- multi-modal
+tags:
+- llm
+- game
+- werewolf
+datasets:
+  evaluation:
+  test:
+  train:
+models:
+license: apache-2.0
+---
+
 # AI 博弈场
 
 一个支持人类、规则 Bot 与多家大模型混合入座的社交博弈网站。当前首个完整玩法为经典 12 人狼人杀（4 狼、4 民、预言家、女巫、猎人、白痴）。
@@ -73,3 +88,9 @@ pnpm check
 依次运行全工作区 lint、TypeScript、Vitest 与 Next.js 生产构建。规则引擎测试覆盖经典牌堆、私密视图、警长票权、人类阻塞和 Bot 完局；模型网关测试覆盖动作约束与席位防伪造。
 
 完整产品与工程资料从 [docs/11-完整开发计划与项目结构.md](./docs/11-完整开发计划与项目结构.md) 开始阅读。
+
+## ModelScope 仓库
+
+```bash
+git clone https://www.modelscope.cn/studios/Ascano/ai-game-arena.git
+```
