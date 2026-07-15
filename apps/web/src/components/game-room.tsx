@@ -29,11 +29,12 @@ import {
   Users,
 } from "lucide-react";
 import Link from "next/link";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 interface RoomSummary {
   id: string;
   name: string;
+  isPublic: boolean;
   status: GameView["status"];
   day: number;
   occupiedHumans: number;
@@ -41,11 +42,14 @@ interface RoomSummary {
 }
 
 interface RoomResponse {
+  revision: number;
   room: RoomSummary;
   view: GameView;
   viewerSeatId: number | null;
+  viewerMode: "host" | "player" | "spectator";
   isHost: boolean;
   inviteAvailableSeatIds: number[];
+  modelReadySeatIds: number[];
   modelConfigurations: ModelConfiguration[];
   automation: {
     pending: boolean;
@@ -54,6 +58,15 @@ interface RoomResponse {
   modelRuns: Array<{ seatId: number; provider: string; model: string; latencyMs: number; inputTokens?: number; outputTokens?: number; status: "success" | "error"; error?: string; createdAt: string }>;
   modelBudget: { maxTurns: number; maxTokens: number; turnsStarted: number; inputTokens: number; outputTokens: number } | null;
 }
+
+type ConnectionState = "connecting" | "live" | "reconnecting" | "fallback";
+
+const CONNECTION_LABELS: Record<ConnectionState, string> = {
+  connecting: "连接中",
+  live: "实时",
+  reconnecting: "重连中",
+  fallback: "降级同步",
+};
 
 interface ModelConfiguration {
   seatId: number;
@@ -108,6 +121,7 @@ function latestPublicSpeech(events: GameEvent[], seatId: number): string | null 
 
 export function GameRoom({ roomId }: { roomId: string }) {
   const [data, setData] = useState<RoomResponse | null>(null);
+  const dataRef = useRef<RoomResponse | null>(null);
   const [inviteToken, setInviteToken] = useState("");
   const [hydrated, setHydrated] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -116,11 +130,23 @@ export function GameRoom({ roomId }: { roomId: string }) {
   const [selectedTarget, setSelectedTarget] = useState<number | null>(null);
   const [copied, setCopied] = useState<number | null>(null);
   const [generatedInvite, setGeneratedInvite] = useState<{ seatId: number; url: string } | null>(null);
+  const [connectionState, setConnectionState] = useState<ConnectionState>("connecting");
 
   useEffect(() => {
-    queueMicrotask(async () => {
+    dataRef.current = data;
+  }, [data]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const syncInviteFromLocation = () => {
       const fragmentInvite = new URLSearchParams(window.location.hash.slice(1)).get("invite");
-      setInviteToken(fragmentInvite ?? new URLSearchParams(window.location.search).get("invite") ?? "");
+      const nextInvite = fragmentInvite ?? new URLSearchParams(window.location.search).get("invite") ?? "";
+      setInviteToken(nextInvite);
+      if (nextInvite) setError("");
+    };
+    syncInviteFromLocation();
+    window.addEventListener("hashchange", syncInviteFromLocation);
+    queueMicrotask(async () => {
       const legacyHostToken = localStorage.getItem(`arena:${roomId}:host`) ?? undefined;
       const legacySeatToken = localStorage.getItem(`arena:${roomId}:seat`) ?? undefined;
       if (legacyHostToken || legacySeatToken) {
@@ -139,8 +165,12 @@ export function GameRoom({ roomId }: { roomId: string }) {
           // 旧版凭据迁移失败时保留原值，方便用户稍后重试。
         }
       }
-      setHydrated(true);
+      if (!cancelled) setHydrated(true);
     });
+    return () => {
+      cancelled = true;
+      window.removeEventListener("hashchange", syncInviteFromLocation);
+    };
   }, [roomId]);
 
   const refresh = useCallback(async () => {
@@ -150,8 +180,14 @@ export function GameRoom({ roomId }: { roomId: string }) {
         cache: "no-store",
       });
       const body = await response.json();
-      if (!response.ok) throw new Error(body.error ?? "读取牌局失败");
-      setData(body);
+      if (!response.ok) {
+        if (response.status === 403 || response.status === 404) {
+          dataRef.current = null;
+          setData(null);
+        }
+        throw new Error(body.error ?? "读取牌局失败");
+      }
+      setData((current) => !current || body.revision >= current.revision ? body : current);
       setError("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "读取牌局失败");
@@ -159,13 +195,72 @@ export function GameRoom({ roomId }: { roomId: string }) {
   }, [hydrated, roomId]);
 
   useEffect(() => {
+    if (!hydrated || inviteToken) return;
     const initial = window.setTimeout(() => void refresh(), 0);
-    const timer = window.setInterval(() => void refresh(), 1800);
-    return () => {
-      window.clearTimeout(initial);
-      window.clearInterval(timer);
+    return () => window.clearTimeout(initial);
+  }, [hydrated, inviteToken, refresh]);
+
+  const hasRoomData = data !== null;
+  useEffect(() => {
+    if (!hydrated || inviteToken || !hasRoomData) return;
+    let closed = false;
+    let fallbackTimer: number | undefined;
+    let fallbackPoll: number | undefined;
+    const after = dataRef.current?.revision ?? 0;
+    const source = new EventSource(`/api/rooms/${roomId}/events?after=${after}`);
+
+    const stopFallback = () => {
+      if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+      if (fallbackPoll !== undefined) window.clearInterval(fallbackPoll);
+      fallbackTimer = undefined;
+      fallbackPoll = undefined;
     };
-  }, [refresh]);
+    const scheduleFallback = () => {
+      if (fallbackTimer !== undefined || fallbackPoll !== undefined) return;
+      fallbackTimer = window.setTimeout(() => {
+        fallbackTimer = undefined;
+        if (closed) return;
+        setConnectionState("fallback");
+        void refresh();
+        fallbackPoll = window.setInterval(() => void refresh(), 5_000);
+      }, 4_000);
+    };
+    const receiveRevision = (event: Event) => {
+      try {
+        const payload = JSON.parse((event as MessageEvent<string>).data) as { revision?: number };
+        if (typeof payload.revision === "number" && payload.revision > (dataRef.current?.revision ?? -1)) {
+          void refresh();
+        }
+      } catch {
+        // 畸形通知不参与状态更新，下一次心跳或回退轮询会恢复一致性。
+      }
+    };
+
+    source.onopen = () => {
+      if (closed) return;
+      stopFallback();
+      setConnectionState("live");
+    };
+    source.onerror = () => {
+      if (closed) return;
+      setConnectionState(fallbackPoll === undefined ? "reconnecting" : "fallback");
+      scheduleFallback();
+    };
+    source.addEventListener("ready", receiveRevision);
+    source.addEventListener("room", receiveRevision);
+    source.addEventListener("unavailable", () => {
+      source.close();
+      setConnectionState("fallback");
+      void refresh();
+    });
+    scheduleFallback();
+
+    return () => {
+      closed = true;
+      stopFallback();
+      source.close();
+    };
+  }, [hasRoomData, hydrated, inviteToken, refresh, roomId]);
 
   useEffect(() => {
     if (!hydrated || !data?.viewerSeatId) return;
@@ -372,18 +467,14 @@ export function GameRoom({ roomId }: { roomId: string }) {
     }
   }
 
-  if (!hydrated || !data) {
-    return <main className="room-loading"><LoaderCircle className="spin" /><span>{error || "正在进入圆桌…"}</span></main>;
-  }
-
-  if (inviteToken && !data.viewerSeatId) {
+  if (hydrated && inviteToken && !data?.viewerSeatId) {
     return (
       <main className="join-shell">
         <div className="join-card">
           <span className="join-emblem"><Users size={26} /></span>
           <small>ROOM {roomId}</small>
           <h1>你收到一张<br />圆桌邀请函</h1>
-          <p>加入「{data.room.name}」，身份会在房主开始牌局后私密发放。</p>
+          <p>加入「{data?.room.name ?? "这张私密圆桌"}」，身份会在房主开始牌局后私密发放。</p>
           <form onSubmit={join}>
             <label>玩家名称<input name="playerName" placeholder="输入你的桌面昵称" maxLength={24} required autoFocus /></label>
             <button disabled={busy}>{busy ? <LoaderCircle className="spin" size={17} /> : <LogIn size={17} />} 确认入座</button>
@@ -394,6 +485,10 @@ export function GameRoom({ roomId }: { roomId: string }) {
     );
   }
 
+  if (!hydrated || !data) {
+    return <main className="room-loading"><LoaderCircle className="spin" /><span>{error || "正在进入圆桌…"}</span></main>;
+  }
+
   if (data.view.status === "lobby") {
     const modelsReady = data.modelConfigurations.every((configuration) => configuration.configured);
     return (
@@ -401,29 +496,29 @@ export function GameRoom({ roomId }: { roomId: string }) {
         <header className="room-topbar">
           <Link href="/"><ArrowLeft size={17} /> 大厅</Link>
           <div><strong>{data.room.name}</strong><span>ROOM {roomId}</span></div>
-          <span className="connection-pill"><i /> 已连接</span>
+          <span className={`connection-pill connection-${connectionState}`}><i /> {CONNECTION_LABELS[connectionState]}</span>
         </header>
         <div className="lobby-layout">
           <section className="lobby-heading">
             <span className="eyebrow"><span /> ASSEMBLING TABLE</span>
             <h1>等待所有人<br /><em>围桌而坐</em></h1>
-            <p>{data.room.occupiedHumans}/{data.room.totalHumans} 名人类已入座，{data.modelConfigurations.filter((item) => item.configured).length}/{data.modelConfigurations.length} 个模型 API 已就绪。</p>
+            <p>{data.room.occupiedHumans}/{data.room.totalHumans} 名人类已入座，{data.modelReadySeatIds.length}/{data.view.seats.filter((seat) => seat.controller === "llm").length} 个模型 API 已就绪。</p>
             {data.isHost && <button className="primary-action" disabled={busy || data.room.occupiedHumans < data.room.totalHumans || !modelsReady} onClick={() => post("start")}>
               {busy ? <LoaderCircle className="spin" size={17} /> : <Play size={17} fill="currentColor" />} 开始发牌
             </button>}
             {data.isHost && <button className="danger-text" disabled={busy} onClick={() => void removeRoom()}><Trash2 size={15} /> 删除房间与密钥</button>}
-            {!data.isHost && <div className="waiting-note"><LoaderCircle className="spin" size={16} /> 等待房主开始牌局</div>}
+            {!data.isHost && <div className="waiting-note">{data.viewerMode === "spectator" ? <Eye size={16} /> : <LoaderCircle className="spin" size={16} />} {data.viewerMode === "spectator" ? "公开观战中，私密身份与行动不会显示" : "等待房主开始牌局"}</div>}
             {error && <p className="inline-error">{error}</p>}
           </section>
           <section className="lobby-seats">
             {data.view.seats.map((seat) => {
               const canInvite = data.isHost && data.inviteAvailableSeatIds.includes(seat.id);
               const modelConfiguration = data.modelConfigurations.find((item) => item.seatId === seat.id);
-              const ready = seat.controller === "llm" ? modelConfiguration?.configured : seat.connected;
+              const ready = seat.controller === "llm" ? data.modelReadySeatIds.includes(seat.id) : seat.connected;
               return <div className={`lobby-seat ${ready ? "occupied" : ""}`} key={seat.id}>
                 <span className="seat-index">{String(seat.id).padStart(2, "0")}</span>
                 <span className="seat-controller">{controllerIcon(seat.controller)}</span>
-                <div><strong>{seat.name}</strong><small>{controllerLabel(seat.controller)} · {seat.controller === "llm" ? (ready ? `${modelConfiguration?.provider} / ${modelConfiguration?.model}` : "等待 API 配置") : (seat.connected ? "已就绪" : "等待加入")}</small></div>
+                <div><strong>{seat.name}</strong><small>{controllerLabel(seat.controller)} · {seat.controller === "llm" ? (ready ? `${modelConfiguration?.provider ?? seat.model?.provider ?? "模型"} / ${modelConfiguration?.model ?? seat.model?.model ?? "已配置"}` : "等待 API 配置") : (seat.connected ? "已就绪" : "等待加入")}</small></div>
                 {canInvite && <button aria-label={`生成并复制 ${seat.id} 号邀请`} disabled={busy} onClick={() => void copyInvite(seat.id)}>{copied === seat.id ? <Check size={15} /> : <Copy size={15} />}</button>}
                 {ready && <Check size={15} className="ready-check" />}
               </div>;
@@ -458,12 +553,12 @@ export function GameRoom({ roomId }: { roomId: string }) {
         <Link href="/"><ArrowLeft size={17} /></Link>
         <div className="game-title"><strong>{data.room.name}</strong><span>ROOM {roomId}</span></div>
         <div className="phase-chip">{data.view.phase.startsWith("night") ? <Moon size={15} /> : <Sun size={15} />} 第 {data.view.day} {data.view.phase.startsWith("night") ? "夜" : "天"} · {PHASE_LABELS[data.view.phase]}</div>
-        <div className="topbar-right"><span><Activity size={14} /> {data.automation.pending && !data.automation.blocked ? "模型思考中" : `V${data.view.version}`}</span><span className="connection-pill"><i /> LIVE</span></div>
+        <div className="topbar-right"><span><Activity size={14} /> {data.automation.pending && !data.automation.blocked ? "模型思考中" : `V${data.view.version}`}</span><span className={`connection-pill connection-${connectionState}`}><i /> {CONNECTION_LABELS[connectionState]}</span></div>
       </header>
 
       <div className="game-layout">
         <aside className="identity-panel">
-          <span className="panel-kicker">PRIVATE VIEW</span>
+          <span className="panel-kicker">{data.viewerMode === "spectator" ? "PUBLIC SPECTATOR" : "PRIVATE VIEW"}</span>
           <div className={`role-seal role-${ownSeat?.role ?? "unknown"}`}>
             {ownSeat?.role === "wolf" ? <Skull size={26} /> : ownSeat?.role === "seer" ? <Eye size={26} /> : <Shield size={26} />}
           </div>
@@ -472,6 +567,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
           <p>{ownSeat ? `${String(ownSeat.id).padStart(2, "0")} 号席 · ${ownSeat.name}` : "仅可查看公开信息"}</p>
           <div className="private-facts">
             {data.view.privateFacts.map((fact) => <div key={fact}><span />{fact}</div>)}
+            {data.viewerMode === "spectator" && <div><Eye size={12} />实时流仅包含公开发言、死亡与规则裁决</div>}
           </div>
           <div className="rule-mini"><strong>胜利条件</strong><span>狼人屠民或屠神；好人放逐全部狼人。</span></div>
         </aside>
@@ -522,7 +618,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
         </aside>
       </div>
 
-      <ActionDock
+      {data.viewerMode === "spectator" ? <div className="action-dock waiting spectator-dock"><Eye size={17} /><div><strong>公开观战模式</strong><span>角色、夜间行动和阵营频道始终由服务端隔离。</span></div></div> : <ActionDock
         request={data.view.actionRequest}
         view={data.view}
         busy={busy}
@@ -532,7 +628,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
         setSelectedTarget={setSelectedTarget}
         submit={submitAction}
         makeTargetAction={actionWithTarget}
-      />
+      />}
 
       {data.automation.blocked && <div className="automation-blocked" role="alert">
         <AlertTriangle size={17} />

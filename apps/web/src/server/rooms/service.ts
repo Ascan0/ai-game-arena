@@ -25,8 +25,10 @@ import type {
   RoomSummary,
   RoomViewResponse,
   RoomReplayResponse,
+  RoomStreamCursor,
   SeatModelCredential,
 } from "./types";
+import { publishRoomDeleted, publishRoomRevision } from "./events";
 
 export interface CreateRoomOptions {
   name: string;
@@ -51,7 +53,7 @@ export interface ConfigureModelSeatOptions {
 }
 
 function roomId(): string {
-  return createToken().slice(0, 8).toUpperCase();
+  return createToken().replace(/[^A-Za-z0-9]/g, "").slice(0, 8).toUpperCase();
 }
 
 function summarize(room: RoomRecord): RoomSummary {
@@ -59,6 +61,7 @@ function summarize(room: RoomRecord): RoomSummary {
   return {
     id: room.id,
     name: room.name,
+    isPublic: room.isPublic,
     status: room.game.status,
     day: room.game.day,
     occupiedHumans: humanSeats.filter((seat) => isSeatPresent(room, seat.id)).length,
@@ -177,6 +180,7 @@ async function saveUpdated(room: RoomRecord, previousRevision: number): Promise<
   room.revision = previousRevision + 1;
   room.updatedAt = new Date().toISOString();
   await getRoomRepository().save(room, previousRevision, job);
+  publishRoomRevision(room.id, room.revision);
   if (job) wakeAutomationWorker();
 }
 
@@ -248,6 +252,7 @@ export async function processAutomationJob(job: AutomationJob, workerId: string)
     room.revision = revision + 1;
     room.updatedAt = new Date().toISOString();
     await repository.save(room, revision);
+    publishRoomRevision(room.id, room.revision);
     await repository.failJob(job.id, workerId, message);
     return;
   }
@@ -255,6 +260,7 @@ export async function processAutomationJob(job: AutomationJob, workerId: string)
   room.revision = revision + 1;
   room.updatedAt = new Date().toISOString();
   await repository.save(room, revision);
+  publishRoomRevision(room.id, room.revision);
   revision = room.revision;
   try {
     const result = await createModelGateway().completeTurn({
@@ -316,6 +322,7 @@ export async function processAutomationJob(job: AutomationJob, workerId: string)
       room.revision = revision + 1;
       room.updatedAt = new Date().toISOString();
       await repository.save(room, revision);
+      publishRoomRevision(room.id, room.revision);
       await repository.failJob(job.id, workerId, message);
     } catch (saveError) {
       if (saveError instanceof Error && saveError.message === "ROOM_VERSION_CONFLICT") {
@@ -393,6 +400,7 @@ export async function createRoom(options: CreateRoomOptions, actorUserId: string
   }
   const job = prepareAutomation(room);
   await getRoomRepository().create(room, job);
+  publishRoomRevision(room.id, room.revision);
   if (job) wakeAutomationWorker();
   return { roomId: id, started: room.game.status !== "lobby" };
 }
@@ -445,14 +453,18 @@ export async function getRoomView(id: string, actorUserId?: string | null): Prom
   if (!room) throw new Error("房间不存在");
   const seatId = seatIdForUser(room, actorUserId);
   const actorIsHost = isHost(room, actorUserId);
+  if (!room.isPublic && !seatId && !actorIsHost) throw new Error("无房间访问权限");
   return {
+    revision: room.revision,
     room: summarize(room),
     view: projectRoomForUser(room, seatId, actorIsHost && room.game.status === "ended"),
     viewerSeatId: seatId,
+    viewerMode: actorIsHost ? "host" : seatId ? "player" : "spectator",
     isHost: actorIsHost,
     inviteAvailableSeatIds: actorIsHost
       ? room.access.filter((access) => !access.userId && room.game.seats.find((seat) => seat.id === access.seatId)?.controller === "human").map((access) => access.seatId)
       : [],
+    modelReadySeatIds: room.modelCredentials.map((credential) => credential.seatId),
     modelConfigurations: actorIsHost ? modelConfigurationViews(room) : [],
     automation: {
       pending: hasAutomatedRequest(room),
@@ -464,6 +476,19 @@ export async function getRoomView(id: string, actorUserId?: string | null): Prom
     },
     modelRuns: actorIsHost ? room.modelRuns.slice(-30) : [],
     modelBudget: actorIsHost ? room.modelBudget : null,
+  };
+}
+
+export async function getRoomStreamCursor(id: string, actorUserId?: string | null): Promise<RoomStreamCursor> {
+  const found = await getRoomRepository().get(id);
+  const room = found ? normalizeRoom(found) : null;
+  if (!room) throw new Error("房间不存在");
+  const seatId = seatIdForUser(room, actorUserId);
+  const actorIsHost = isHost(room, actorUserId);
+  if (!room.isPublic && !seatId && !actorIsHost) throw new Error("无房间访问权限");
+  return {
+    revision: room.revision,
+    viewerMode: actorIsHost ? "host" : seatId ? "player" : "spectator",
   };
 }
 
@@ -507,6 +532,7 @@ export async function advanceRoom(id: string, actorUserId: string, force = false
     room.revision += 1;
     room.updatedAt = new Date().toISOString();
     await repository.save(room, room.revision - 1, job);
+    publishRoomRevision(room.id, room.revision);
   } else if (job) {
     await repository.enqueue(job);
   }
@@ -643,6 +669,7 @@ export async function deleteRoom(id: string, actorUserId: string): Promise<void>
   if (!room) throw new Error("房间不存在");
   if (!isHost(normalizeRoom(room), actorUserId)) throw new Error("无房主权限");
   await repository.delete(id);
+  publishRoomDeleted(id);
 }
 
 export async function updateModelBudget(

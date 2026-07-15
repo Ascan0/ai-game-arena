@@ -5,6 +5,7 @@ vi.mock("server-only", () => ({}));
 import { clearModelSeat, configureModelSeat, createRoom, getRoomView, joinRoom, rotateSeatInvite, submitRoomAction } from "./service";
 import { createMemoryRoomRepository, setRoomRepositoryForTests } from "./repository";
 import { chooseBotAction, createGame, getActionRequests, startGame } from "@ai-arena/game-core";
+import type { RoomRecord } from "./types";
 
 const HOST_USER_ID = "host-user";
 
@@ -14,6 +15,17 @@ describe("room model credential boundary", () => {
     vi.stubEnv("MODEL_CREDENTIALS_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY");
     vi.stubEnv("DATABASE_URL", "");
     setRoomRepositoryForTests(createMemoryRoomRepository());
+  });
+
+  it("creates route-safe eight-character room identifiers", async () => {
+    const created = await createRoom({
+      name: "route-id-test",
+      hostName: "host",
+      humanCount: 1,
+      llmCount: 11,
+      isPublic: true,
+    }, HOST_USER_ID);
+    expect(created.roomId).toMatch(/^[A-Z0-9]{8}$/);
   });
 
   it("returns configuration status to the host without returning plaintext or ciphertext credentials", async () => {
@@ -65,6 +77,66 @@ describe("room model credential boundary", () => {
       apiKey: "sk-test-membership",
       temperature: 0.5,
     })).rejects.toThrow("无房主权限");
+  });
+
+  it("blocks room-id enumeration for private rooms while allowing their bound members", async () => {
+    const created = await createRoom({
+      name: "private-access-test",
+      hostName: "host",
+      humanCount: 1,
+      llmCount: 11,
+      isPublic: false,
+    }, HOST_USER_ID);
+    await expect(getRoomView(created.roomId, "unrelated-user")).rejects.toThrow("无房间访问权限");
+    await expect(getRoomView(created.roomId)).rejects.toThrow("无房间访问权限");
+    await expect(getRoomView(created.roomId, HOST_USER_ID)).resolves.toMatchObject({ viewerMode: "host", viewerSeatId: 1 });
+  });
+
+  it("gives public spectators a projection without private roles, actions, logs, or credentials", async () => {
+    const repository = createMemoryRoomRepository();
+    setRoomRepositoryForTests(repository);
+    const initial = createGame({
+      id: "SPECTATE",
+      seed: "spectator-boundary",
+      seats: Array.from({ length: 12 }, (_, index) => ({ id: index + 1, name: `${index + 1}`, controller: "bot" as const })),
+    });
+    const game = startGame(initial);
+    const now = new Date().toISOString();
+    const room: RoomRecord = {
+      id: game.id,
+      revision: 4,
+      name: "public spectator test",
+      isPublic: true,
+      hostUserId: "host",
+      hostTokenHash: "",
+      access: [],
+      game,
+      modelCredentials: [],
+      modelRuns: [{ seatId: 2, provider: "private-provider", model: "private-model", latencyMs: 1, status: "success", createdAt: now }],
+      modelBudget: { maxTurns: 300, maxTokens: 2_000_000, turnsStarted: 1, inputTokens: 20, outputTokens: 10 },
+      agentMemories: [{ seatId: 2, summary: "private reasoning", sourceGameVersion: game.version, updatedAt: now }],
+      replayInitialGame: initial,
+      actionHistory: [],
+      processedMutationIds: [],
+      automationBlock: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await repository.create(room);
+
+    const response = await getRoomView(room.id, "spectator-user");
+    const serialized = JSON.stringify(response);
+    expect(response).toMatchObject({ revision: 4, viewerMode: "spectator", viewerSeatId: null, isHost: false });
+    expect(response.view.actionRequest).toBeNull();
+    expect(response.view.privateFacts).toEqual([]);
+    expect(response.view.seats.every((seat) => seat.role === undefined)).toBe(true);
+    expect(response.view.events.every((event) => event.visibility === "public")).toBe(true);
+    expect(response.modelConfigurations).toEqual([]);
+    expect(response.modelRuns).toEqual([]);
+    expect(response.modelBudget).toBeNull();
+    expect(serialized).not.toContain("private reasoning");
+    expect(serialized).not.toContain("private-provider");
+    expect(serialized).not.toContain("spectator-boundary");
   });
 
   it("deduplicates a retried human action by its durable mutation id", async () => {

@@ -25,6 +25,7 @@ button:disabled { cursor: not-allowed; opacity: .48; }
 
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+@keyframes pulse { 0%,100% { opacity: .45; } 50% { opacity: 1; } }
 
 .site-header {
   height: 72px; display: flex; align-items: center; justify-content: space-between;
@@ -164,6 +165,8 @@ button:disabled { cursor: not-allowed; opacity: .48; }
 .room-topbar > div span { font-size: 8px; letter-spacing: .17em; color: #899198; }
 .connection-pill { display: inline-flex; align-items: center; justify-content: center; gap: 7px; color: #6e7a82; font-size: 9px; letter-spacing: .1em; }
 .connection-pill i { width: 6px; height: 6px; border-radius: 50%; background: #5b8c72; box-shadow: 0 0 0 3px #d4e2d9; }
+.connection-pill.connection-connecting i, .connection-pill.connection-reconnecting i { background: #b9893e; box-shadow: 0 0 0 3px rgba(185,137,62,.18); animation: pulse 1.2s ease-in-out infinite; }
+.connection-pill.connection-fallback i { background: #a16b4f; box-shadow: 0 0 0 3px rgba(161,107,79,.18); }
 .lobby-layout { max-width: 1250px; min-width: 0; margin: auto; padding: 70px 35px; display: grid; grid-template-columns: minmax(0,.8fr) minmax(0,1.2fr); gap: 80px; }
 .lobby-layout > * { min-width: 0; }
 .lobby-heading { padding-top: 35px; }
@@ -258,6 +261,9 @@ button:disabled { cursor: not-allowed; opacity: .48; }
 .private-facts { border-top: 1px solid #3e4b58; margin-top: 27px; padding-top: 16px; display: flex; flex-direction: column; gap: 11px; }
 .private-facts div { color: #b8c3cb; font-size: 10px; line-height: 1.5; display: flex; gap: 8px; }
 .private-facts div > span { width: 4px; height: 4px; background: var(--gold); flex: none; margin-top: 5px; }
+.private-facts div > svg { flex: none; margin-top: 1px; color: var(--blue); }
+.spectator-dock { border-top-color: #789db5; }
+.spectator-dock > svg { flex: none; color: #5c7f97; }
 .rule-mini { position: absolute; bottom: 130px; width: 185px; border-top: 1px solid #3e4b58; padding-top: 14px; display: flex; flex-direction: column; gap: 6px; }
 .rule-mini strong { color: #9aa7b1; font-size: 9px; }
 .rule-mini span { color: #697985; font-size: 9px; line-height: 1.6; }

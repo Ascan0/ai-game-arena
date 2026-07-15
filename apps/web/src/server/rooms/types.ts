@@ -128,6 +128,7 @@ export interface RoomReplayResponse {
 export interface RoomSummary {
   id: string;
   name: string;
+  isPublic: boolean;
   status: GameState["status"];
   day: number;
   occupiedHumans: number;
@@ -136,11 +137,14 @@ export interface RoomSummary {
 }
 
 export interface RoomViewResponse {
+  revision: number;
   room: RoomSummary;
   view: GameView;
   viewerSeatId: number | null;
+  viewerMode: "host" | "player" | "spectator";
   isHost: boolean;
   inviteAvailableSeatIds: number[];
+  modelReadySeatIds: number[];
   modelConfigurations: ModelSeatConfiguration[];
   automation: {
     pending: boolean;
@@ -148,6 +152,11 @@ export interface RoomViewResponse {
   };
   modelRuns: ModelRunLog[];
   modelBudget: ModelBudget | null;
+}
+
+export interface RoomStreamCursor {
+  revision: number;
+  viewerMode: RoomViewResponse["viewerMode"];
 }
 
 export interface CreatedRoom {
