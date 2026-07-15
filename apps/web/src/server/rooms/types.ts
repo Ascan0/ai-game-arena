@@ -2,6 +2,8 @@ import type { GameAction, GameState, GameView } from "@ai-arena/game-core";
 
 export interface SeatAccess {
   seatId: number;
+  userId?: string | null;
+  lastSeenAt?: string;
   inviteTokenHash: string | null;
   seatTokenHash: string | null;
 }
@@ -96,6 +98,7 @@ export interface RoomRecord {
   revision: number;
   name: string;
   isPublic: boolean;
+  hostUserId?: string | null;
   hostTokenHash: string;
   access: SeatAccess[];
   game: GameState;
@@ -105,6 +108,7 @@ export interface RoomRecord {
   agentMemories: AgentMemory[];
   replayInitialGame: GameState | null;
   actionHistory: GameAction[];
+  processedMutationIds?: string[];
   automationBlock: AutomationBlock | null;
   createdAt: string;
   updatedAt: string;
@@ -136,6 +140,7 @@ export interface RoomViewResponse {
   view: GameView;
   viewerSeatId: number | null;
   isHost: boolean;
+  inviteAvailableSeatIds: number[];
   modelConfigurations: ModelSeatConfiguration[];
   automation: {
     pending: boolean;
@@ -147,9 +152,6 @@ export interface RoomViewResponse {
 
 export interface CreatedRoom {
   roomId: string;
-  hostToken: string;
-  seatToken: string;
-  invites: Array<{ seatId: number; inviteToken: string }>;
   started: boolean;
 }
 

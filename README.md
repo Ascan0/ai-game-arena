@@ -71,7 +71,7 @@ packages/shared/          跨包 API 基础类型
 docs/                     产品、规则、架构、路线、视觉与上线文档
 ```
 
-关键边界：模型只产生候选动作，`game-core` 是唯一裁决者；客户端和模型都只接收 `projectGame` 生成的所属视图，永远不直接读取完整状态。其他玩家发言只作为不可信游戏记录进入提示词，不能覆盖系统规则；API Key 只在发送请求头时解密，模型上下文与日志均拿不到密钥。
+关键边界：模型只产生候选动作，`game-core` 是唯一裁决者；客户端和模型都只接收 `projectGame` 生成的所属视图，永远不直接读取完整状态。其他玩家发言只作为不可信游戏记录进入提示词，不能覆盖系统规则；API Key 只在发送请求头时解密，模型上下文与日志均拿不到密钥。人类身份使用服务端不透明会话，浏览器仅持有 `HttpOnly`、`SameSite=Lax` Cookie，不再把房主或席位令牌写入 Web Storage。
 
 ## 环境变量
 
@@ -79,6 +79,9 @@ docs/                     产品、规则、架构、路线、视觉与上线文
 
 - `DATABASE_URL`：PostgreSQL 连接；优先级高于文件仓库。
 - `ROOM_STORAGE_FILE`：单实例原子 JSON 仓库路径；ModelScope 镜像默认指向官方持久卷。
+- `AUTH_STORAGE_FILE`：可选的账号会话原子文件；未填写时从 `ROOM_STORAGE_FILE` 自动派生。
+- `APP_ORIGIN`：生产规范来源，参与 Cookie 状态变更 API 的严格同源校验。
+- `SESSION_COOKIE_SECURE`：仅用于本地 HTTP 调试覆盖；生产默认启用 Secure Cookie。
 - `MODEL_CREDENTIALS_KEY`：生产必填，32 字节 Base64URL 主密钥，用于加密逐席位 API Key。
 - `MODEL_COMPATIBLE_ALLOWED_HOSTS`：自定义 OpenAI-compatible 地址的精确域名允许列表。
 - `DEFAULT_LLM_PROVIDER` / `DEFAULT_LLM_MODEL`
@@ -89,7 +92,7 @@ docs/                     产品、规则、架构、路线、视觉与上线文
 pnpm check
 ```
 
-依次运行全工作区 lint、TypeScript、Vitest 与 Next.js 生产构建。测试覆盖经典牌堆、私密视图、规则完整完局、提示词边界、动作约束、席位防伪造、API Key 加密绑定、持久化任务原子提交、租约恢复、迟到响应拒绝、预算暂停/恢复，以及适配器不把密钥写入请求正文或错误信息。
+依次运行全工作区 lint、TypeScript、Vitest 与 Next.js 生产构建。测试覆盖经典牌堆、私密视图、规则完整完局、提示词边界、动作约束、席位防伪造、HttpOnly 不透明会话、同源与限流防护、API Key 加密绑定、持久化任务原子提交、租约恢复、迟到响应拒绝、预算暂停/恢复，以及适配器不把密钥写入请求正文或错误信息。
 
 完整产品与工程资料从 [docs/11-完整开发计划与项目结构.md](./docs/11-完整开发计划与项目结构.md) 开始阅读。
 

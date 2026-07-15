@@ -181,6 +181,13 @@ button:disabled { cursor: not-allowed; opacity: .48; }
 .lobby-seat small { color: #8b949a; font-size: 9px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lobby-seat button { width: 28px; height: 28px; display: grid; place-items: center; border: 0; background: #e2e7e4; color: #56636e; }
 .ready-check { color: var(--green); }
+.invite-share-panel { min-width: 0; grid-column: 1/-1; display: grid; grid-template-columns: minmax(180px,.7fr) minmax(260px,1.6fr) auto auto; gap: 10px; align-items: center; padding: 16px 18px; border: 1px solid #b9c5bf; background: #f8faf7; }
+.invite-share-panel > div { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.invite-share-panel strong { font-size: 12px; }
+.invite-share-panel small { color: #78847e; font-size: 9px; }
+.invite-share-panel input { min-width: 0; width: 100%; height: 38px; padding: 0 11px; border: 1px solid #c5ccc8; background: white; color: #52616a; font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.invite-share-panel button { height: 38px; padding: 0 14px; border: 0; background: var(--navy); color: white; display: inline-flex; align-items: center; gap: 6px; justify-content: center; font-size: 10px; }
+.invite-share-panel button.quiet { background: #e5e9e6; color: #5e6964; }
 .model-setup-panel { min-width: 0; max-width: 100%; grid-column: 1/-1; background: #f8f8f4; border: 1px solid #bcc5c1; box-shadow: 10px 12px 0 #cfd4d0; padding: 27px; }
 .model-setup-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 35px; padding-bottom: 20px; border-bottom: 1px solid #d1d6d3; }
 .model-setup-heading h2 { display: flex; align-items: center; gap: 9px; font-family: "Songti SC", serif; font-size: 21px; margin: 7px 0 0; }
@@ -367,6 +374,8 @@ button:disabled { cursor: not-allowed; opacity: .48; }
   .lobby-layout { grid-template-columns: 1fr; padding: 35px 18px; gap: 40px; }
   .lobby-heading h1 { font-size: 43px; }
   .lobby-seats { grid-template-columns: 1fr; }
+  .invite-share-panel { grid-template-columns: 1fr auto; }
+  .invite-share-panel > div, .invite-share-panel input { grid-column: 1/-1; }
   .model-setup-heading { flex-direction: column; gap: 12px; }
   .model-seat-form { grid-template-columns: 1fr; }
   .model-form-title, .strategy-field { grid-column: auto; }

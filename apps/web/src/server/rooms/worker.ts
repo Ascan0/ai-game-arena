@@ -2,6 +2,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { getRoomRepository } from "./repository";
 import { processAutomationJob } from "./service";
+import { getAuthRepository } from "../auth/repository";
 
 const workerId = `web-${process.pid}-${randomUUID()}`;
 const leaseMs = 90_000;
@@ -28,7 +29,7 @@ async function run(): Promise<void> {
     try {
       const repository = getRoomRepository();
       if (Date.now() - lastCleanupAt > 60 * 60 * 1_000) {
-        await repository.cleanupExpired();
+        await Promise.all([repository.cleanupExpired(), getAuthRepository().cleanupExpired()]);
         lastCleanupAt = Date.now();
       }
       const job = await repository.claimJob(workerId, leaseMs);

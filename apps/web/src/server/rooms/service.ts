@@ -61,7 +61,7 @@ function summarize(room: RoomRecord): RoomSummary {
     name: room.name,
     status: room.game.status,
     day: room.game.day,
-    occupiedHumans: humanSeats.filter((seat) => seat.connected).length,
+    occupiedHumans: humanSeats.filter((seat) => isSeatPresent(room, seat.id)).length,
     totalHumans: humanSeats.length,
     createdAt: room.createdAt,
   };
@@ -87,6 +87,9 @@ function normalizeRoom(room: RoomRecord): RoomRecord {
   room.agentMemories ??= [];
   room.replayInitialGame ??= null;
   room.actionHistory ??= [];
+  room.processedMutationIds ??= [];
+  room.hostUserId ??= null;
+  for (const access of room.access) access.userId ??= null;
   return room;
 }
 
@@ -99,8 +102,38 @@ function memoryFor(room: RoomRecord, seatId: number): string | undefined {
   return room.agentMemories.find((memory) => memory.seatId === seatId)?.summary;
 }
 
+const PRESENCE_TTL_MS = 60_000;
+
+function isSeatPresent(room: RoomRecord, seatId: number, now = Date.now()): boolean {
+  const access = room.access.find((item) => item.seatId === seatId);
+  if (!access?.userId || !access.lastSeenAt) return false;
+  return now - new Date(access.lastSeenAt).getTime() <= PRESENCE_TTL_MS;
+}
+
 function allHumansConnected(room: RoomRecord): boolean {
-  return room.game.seats.every((seat) => seat.controller !== "human" || seat.connected);
+  const now = Date.now();
+  return room.game.seats.every((seat) => seat.controller !== "human" || isSeatPresent(room, seat.id, now));
+}
+
+function isHost(room: RoomRecord, userId?: string | null): boolean {
+  return Boolean(userId && room.hostUserId === userId);
+}
+
+function seatIdForUser(room: RoomRecord, userId?: string | null): number | null {
+  if (!userId) return null;
+  return room.access.find((item) => item.userId === userId)?.seatId ?? null;
+}
+
+function projectRoomForUser(room: RoomRecord, seatId: number | null, revealAll: boolean) {
+  const view = projectGame(room.game, seatId, revealAll);
+  const now = Date.now();
+  return {
+    ...view,
+    seats: view.seats.map((seat) => ({
+      ...seat,
+      connected: seat.controller === "human" ? isSeatPresent(room, seat.id, now) : seat.connected,
+    })),
+  };
 }
 
 function wakeAutomationWorker(): void {
@@ -294,14 +327,12 @@ export async function processAutomationJob(job: AutomationJob, workerId: string)
   }
 }
 
-export async function createRoom(options: CreateRoomOptions): Promise<CreatedRoom> {
+export async function createRoom(options: CreateRoomOptions, actorUserId: string): Promise<CreatedRoom> {
   if (options.humanCount < 1 || options.humanCount > 12) throw new Error("人类席位数必须为 1–12");
   if (options.llmCount < 0 || options.humanCount + options.llmCount !== 12) throw new Error("API 模式下人类与模型席位必须合计 12 席");
   if (options.maxModelTurns !== undefined && (options.maxModelTurns < 10 || options.maxModelTurns > 2_000)) throw new Error("模型回合预算必须为 10–2000");
   if (options.maxModelTokens !== undefined && (options.maxModelTokens < 10_000 || options.maxModelTokens > 50_000_000)) throw new Error("Token 预算必须为 10000–50000000");
   const id = roomId();
-  const hostToken = createToken();
-  const hostSeatToken = createToken();
   const defaultModel = options.model ?? {
     provider: process.env.DEFAULT_LLM_PROVIDER ?? "openai",
     model: process.env.DEFAULT_LLM_MODEL ?? "gpt-4.1-mini",
@@ -320,22 +351,23 @@ export async function createRoom(options: CreateRoomOptions): Promise<CreatedRoo
     }),
   });
   game.seats[0].connected = true;
-  const invites: CreatedRoom["invites"] = [];
+  const now = new Date().toISOString();
   const access = game.seats
     .filter((seat) => seat.controller === "human")
-    .map((seat) => {
-      if (seat.id === 1) return { seatId: 1, inviteTokenHash: null, seatTokenHash: hashToken(hostSeatToken) };
-      const inviteToken = createToken();
-      invites.push({ seatId: seat.id, inviteToken });
-      return { seatId: seat.id, inviteTokenHash: hashToken(inviteToken), seatTokenHash: null };
-    });
-  const now = new Date().toISOString();
+    .map((seat) => ({
+      seatId: seat.id,
+      userId: seat.id === 1 ? actorUserId : null,
+      lastSeenAt: seat.id === 1 ? now : undefined,
+      inviteTokenHash: null,
+      seatTokenHash: null,
+    }));
   const room: RoomRecord = {
     id,
     revision: 0,
     name: options.name,
     isPublic: options.isPublic,
-    hostTokenHash: hashToken(hostToken),
+    hostUserId: actorUserId,
+    hostTokenHash: "",
     access,
     game,
     modelCredentials: [],
@@ -350,6 +382,7 @@ export async function createRoom(options: CreateRoomOptions): Promise<CreatedRoo
     agentMemories: [],
     replayInitialGame: null,
     actionHistory: [],
+    processedMutationIds: [],
     automationBlock: null,
     createdAt: now,
     updatedAt: now,
@@ -361,33 +394,42 @@ export async function createRoom(options: CreateRoomOptions): Promise<CreatedRoo
   const job = prepareAutomation(room);
   await getRoomRepository().create(room, job);
   if (job) wakeAutomationWorker();
-  return { roomId: id, hostToken, seatToken: hostSeatToken, invites, started: room.game.status !== "lobby" };
+  return { roomId: id, started: room.game.status !== "lobby" };
 }
 
-export async function joinRoom(id: string, inviteToken: string, playerName: string): Promise<{ seatToken: string; seatId: number }> {
+export async function joinRoom(id: string, actorUserId: string, inviteToken: string, playerName: string): Promise<{ seatId: number }> {
   const repository = getRoomRepository();
   const found = await repository.get(id);
   const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
   if (room.game.status !== "lobby") throw new Error("游戏已经开始");
+  const existingAccess = room.access.find((item) => item.userId === actorUserId);
+  if (existingAccess) {
+    existingAccess.lastSeenAt = new Date().toISOString();
+    const existingSeat = room.game.seats.find((item) => item.id === existingAccess.seatId)!;
+    existingSeat.connected = true;
+    await saveUpdated(room, room.revision);
+    return { seatId: existingSeat.id };
+  }
   const access = room.access.find((item) => tokenMatches(inviteToken, item.inviteTokenHash));
   if (!access) throw new Error("邀请已失效或不正确");
-  const token = createToken();
   access.inviteTokenHash = null;
-  access.seatTokenHash = hashToken(token);
+  access.seatTokenHash = null;
+  access.userId = actorUserId;
+  access.lastSeenAt = new Date().toISOString();
   const seat = room.game.seats.find((item) => item.id === access.seatId)!;
   seat.name = playerName.trim().slice(0, 24) || `${seat.id}号玩家`;
   seat.connected = true;
   await saveUpdated(room, room.revision);
-  return { seatToken: token, seatId: seat.id };
+  return { seatId: seat.id };
 }
 
-export async function startRoom(id: string, hostToken: string): Promise<void> {
+export async function startRoom(id: string, actorUserId: string): Promise<void> {
   const repository = getRoomRepository();
   const found = await repository.get(id);
   const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
-  if (!tokenMatches(hostToken, room.hostTokenHash)) throw new Error("无房主权限");
+  if (!isHost(room, actorUserId)) throw new Error("无房主权限");
   if (!allHumansConnected(room)) throw new Error("仍有人类席位未入座");
   if (!allModelsConfigured(room)) throw new Error("仍有模型席位未配置 API");
   const revision = room.revision;
@@ -397,60 +439,62 @@ export async function startRoom(id: string, hostToken: string): Promise<void> {
   await saveUpdated(room, revision);
 }
 
-function seatIdForToken(room: RoomRecord, seatToken?: string | null): number | null {
-  return room.access.find((item) => tokenMatches(seatToken, item.seatTokenHash))?.seatId ?? null;
-}
-
-export async function getRoomView(id: string, seatToken?: string | null, hostToken?: string | null): Promise<RoomViewResponse> {
+export async function getRoomView(id: string, actorUserId?: string | null): Promise<RoomViewResponse> {
   const found = await getRoomRepository().get(id);
   const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
-  const seatId = seatIdForToken(room, seatToken);
-  const isHost = tokenMatches(hostToken, room.hostTokenHash);
+  const seatId = seatIdForUser(room, actorUserId);
+  const actorIsHost = isHost(room, actorUserId);
   return {
     room: summarize(room),
-    view: projectGame(room.game, seatId, isHost && room.game.status === "ended"),
+    view: projectRoomForUser(room, seatId, actorIsHost && room.game.status === "ended"),
     viewerSeatId: seatId,
-    isHost,
-    modelConfigurations: isHost ? modelConfigurationViews(room) : [],
+    isHost: actorIsHost,
+    inviteAvailableSeatIds: actorIsHost
+      ? room.access.filter((access) => !access.userId && room.game.seats.find((seat) => seat.id === access.seatId)?.controller === "human").map((access) => access.seatId)
+      : [],
+    modelConfigurations: actorIsHost ? modelConfigurationViews(room) : [],
     automation: {
       pending: hasAutomatedRequest(room),
-      blocked: isHost
+      blocked: actorIsHost
         ? room.automationBlock
         : room.automationBlock
           ? { seatId: room.automationBlock.seatId, message: "模型席位暂时无法继续", createdAt: room.automationBlock.createdAt }
           : null,
     },
-    modelRuns: isHost ? room.modelRuns.slice(-30) : [],
-    modelBudget: isHost ? room.modelBudget : null,
+    modelRuns: actorIsHost ? room.modelRuns.slice(-30) : [],
+    modelBudget: actorIsHost ? room.modelBudget : null,
   };
 }
 
 export async function submitRoomAction(
   id: string,
-  seatToken: string,
+  actorUserId: string,
   action: GameAction,
   expectedVersion?: number,
+  mutationId?: string,
 ): Promise<void> {
   const repository = getRoomRepository();
   const found = await repository.get(id);
   const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
-  const seatId = seatIdForToken(room, seatToken);
+  const seatId = seatIdForUser(room, actorUserId);
   if (!seatId) throw new Error("无席位权限");
+  if (mutationId && room.processedMutationIds?.includes(mutationId)) return;
   if (expectedVersion !== undefined && room.game.version !== expectedVersion) throw new Error("GAME_VERSION_CONFLICT");
   if (action.seatId !== seatId) throw new Error("不能替其他席位行动");
   const revision = room.revision;
   applyRecordedAction(room, action);
+  if (mutationId) room.processedMutationIds = [...(room.processedMutationIds ?? []), mutationId].slice(-200);
   await saveUpdated(room, revision);
 }
 
-export async function advanceRoom(id: string, hostToken: string, force = false): Promise<void> {
+export async function advanceRoom(id: string, actorUserId: string, force = false): Promise<void> {
   const repository = getRoomRepository();
   const found = await repository.get(id);
   const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
-  if (!tokenMatches(hostToken, room.hostTokenHash)) throw new Error("无房主权限");
+  if (!isHost(room, actorUserId)) throw new Error("无房主权限");
   if (room.automationBlock && !force) return;
   if (force) {
     room.automationBlock = null;
@@ -471,7 +515,7 @@ export async function advanceRoom(id: string, hostToken: string, force = false):
 
 export async function configureModelSeat(
   id: string,
-  hostToken: string,
+  actorUserId: string,
   seatId: number,
   options: ConfigureModelSeatOptions,
 ): Promise<void> {
@@ -479,7 +523,7 @@ export async function configureModelSeat(
   const found = await repository.get(id);
   const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
-  if (!tokenMatches(hostToken, room.hostTokenHash)) throw new Error("无房主权限");
+  if (!isHost(room, actorUserId)) throw new Error("无房主权限");
   if (room.game.status !== "lobby") throw new Error("开局后不能更换模型配置");
   const seat = room.game.seats.find((item) => item.id === seatId);
   if (!seat || seat.controller !== "llm") throw new Error("该席位不是模型玩家");
@@ -507,12 +551,12 @@ export async function configureModelSeat(
   await saveUpdated(room, room.revision);
 }
 
-export async function clearModelSeat(id: string, hostToken: string, seatId: number): Promise<void> {
+export async function clearModelSeat(id: string, actorUserId: string, seatId: number): Promise<void> {
   const repository = getRoomRepository();
   const found = await repository.get(id);
   const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
-  if (!tokenMatches(hostToken, room.hostTokenHash)) throw new Error("无房主权限");
+  if (!isHost(room, actorUserId)) throw new Error("无房主权限");
   if (room.game.status !== "lobby") throw new Error("开局后不能更换模型配置");
   const seat = room.game.seats.find((item) => item.id === seatId);
   if (!seat || seat.controller !== "llm") throw new Error("该席位不是模型玩家");
@@ -520,22 +564,90 @@ export async function clearModelSeat(id: string, hostToken: string, seatId: numb
   await saveUpdated(room, room.revision);
 }
 
+export async function rotateSeatInvite(id: string, actorUserId: string, seatId: number): Promise<{ inviteToken: string }> {
+  const repository = getRoomRepository();
+  const found = await repository.get(id);
+  const room = found ? normalizeRoom(found) : null;
+  if (!room) throw new Error("房间不存在");
+  if (!isHost(room, actorUserId)) throw new Error("无房主权限");
+  if (room.game.status !== "lobby") throw new Error("游戏已经开始");
+  const access = room.access.find((item) => item.seatId === seatId);
+  const seat = room.game.seats.find((item) => item.id === seatId);
+  if (!access || seat?.controller !== "human") throw new Error("该席位不是人类玩家");
+  if (access.userId) throw new Error("该席位已经有人入座");
+  const inviteToken = createToken();
+  access.inviteTokenHash = hashToken(inviteToken);
+  await saveUpdated(room, room.revision);
+  return { inviteToken };
+}
+
+export async function heartbeatRoom(id: string, actorUserId: string): Promise<{ seatId: number }> {
+  const repository = getRoomRepository();
+  const found = await repository.get(id);
+  const room = found ? normalizeRoom(found) : null;
+  if (!room) throw new Error("房间不存在");
+  const access = room.access.find((item) => item.userId === actorUserId);
+  if (!access) throw new Error("无席位权限");
+  const now = new Date().toISOString();
+  if (!access.lastSeenAt || Date.now() - new Date(access.lastSeenAt).getTime() >= 10_000) {
+    access.lastSeenAt = now;
+    const seat = room.game.seats.find((item) => item.id === access.seatId);
+    if (seat) seat.connected = true;
+    await saveUpdated(room, room.revision);
+  }
+  return { seatId: access.seatId };
+}
+
+export async function claimLegacyRoomAccess(
+  id: string,
+  actorUserId: string,
+  legacyHostToken?: string,
+  legacySeatToken?: string,
+): Promise<{ claimedHost: boolean; claimedSeatId: number | null }> {
+  const repository = getRoomRepository();
+  const found = await repository.get(id);
+  const room = found ? normalizeRoom(found) : null;
+  if (!room) throw new Error("房间不存在");
+  let changed = false;
+  let claimedHost = isHost(room, actorUserId);
+  let claimedSeatId = seatIdForUser(room, actorUserId);
+  if (!claimedHost && legacyHostToken && tokenMatches(legacyHostToken, room.hostTokenHash)) {
+    room.hostUserId = actorUserId;
+    room.hostTokenHash = "";
+    claimedHost = true;
+    changed = true;
+  }
+  if (!claimedSeatId && legacySeatToken) {
+    const access = room.access.find((item) => tokenMatches(legacySeatToken, item.seatTokenHash));
+    if (access) {
+      access.userId = actorUserId;
+      access.seatTokenHash = null;
+      access.lastSeenAt = new Date().toISOString();
+      claimedSeatId = access.seatId;
+      changed = true;
+    }
+  }
+  if (!claimedHost && !claimedSeatId) throw new Error("旧版房间凭据无效");
+  if (changed) await saveUpdated(room, room.revision);
+  return { claimedHost, claimedSeatId };
+}
+
 export async function listPublicRooms(): Promise<RoomSummary[]> {
   const rooms = await getRoomRepository().listPublic(12);
   return rooms.map(summarize);
 }
 
-export async function deleteRoom(id: string, hostToken: string): Promise<void> {
+export async function deleteRoom(id: string, actorUserId: string): Promise<void> {
   const repository = getRoomRepository();
   const room = await repository.get(id);
   if (!room) throw new Error("房间不存在");
-  if (!tokenMatches(hostToken, room.hostTokenHash)) throw new Error("无房主权限");
+  if (!isHost(normalizeRoom(room), actorUserId)) throw new Error("无房主权限");
   await repository.delete(id);
 }
 
 export async function updateModelBudget(
   id: string,
-  hostToken: string,
+  actorUserId: string,
   maxTurns: number,
   maxTokens: number,
 ): Promise<void> {
@@ -545,7 +657,7 @@ export async function updateModelBudget(
   const found = await repository.get(id);
   const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
-  if (!tokenMatches(hostToken, room.hostTokenHash)) throw new Error("无房主权限");
+  if (!isHost(room, actorUserId)) throw new Error("无房主权限");
   room.modelBudget.maxTurns = maxTurns;
   room.modelBudget.maxTokens = maxTokens;
   const consumedTokens = room.modelBudget.inputTokens + room.modelBudget.outputTokens;
@@ -573,24 +685,23 @@ function replayMatches(room: RoomRecord): boolean {
 
 export async function getRoomReplay(
   id: string,
-  seatToken?: string | null,
-  hostToken?: string | null,
+  actorUserId?: string | null,
 ): Promise<RoomReplayResponse> {
   const found = await getRoomRepository().get(id);
   const room = found ? normalizeRoom(found) : null;
   if (!room) throw new Error("房间不存在");
   if (room.game.status !== "ended") throw new Error("游戏尚未结束");
-  const seatId = seatIdForToken(room, seatToken);
-  const isHost = tokenMatches(hostToken, room.hostTokenHash);
-  if (!room.isPublic && !seatId && !isHost) throw new Error("无复盘权限");
+  const seatId = seatIdForUser(room, actorUserId);
+  const actorIsHost = isHost(room, actorUserId);
+  if (!room.isPublic && !seatId && !actorIsHost) throw new Error("无复盘权限");
   return {
     schemaVersion: 1,
     exportedAt: new Date().toISOString(),
     room: summarize(room),
     seed: room.game.seed,
-    view: projectGame(room.game, seatId, isHost),
+    view: projectRoomForUser(room, seatId, actorIsHost),
     replayVerified: replayMatches(room),
     actionCount: room.actionHistory.length,
-    actions: isHost ? structuredClone(room.actionHistory) : undefined,
+    actions: actorIsHost ? structuredClone(room.actionHistory) : undefined,
   };
 }

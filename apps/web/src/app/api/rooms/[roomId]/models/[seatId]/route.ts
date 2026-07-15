@@ -1,7 +1,8 @@
-import { apiError } from "@/server/http";
+import { apiError, parseRoomId } from "@/server/http";
 import { clearModelSeat, configureModelSeat } from "@/server/rooms/service";
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { mutationSession } from "@/server/auth/http";
 
 const configurationSchema = z.object({
   provider: z.string().trim().min(1).max(40),
@@ -14,12 +15,13 @@ const configurationSchema = z.object({
 
 export async function PUT(request: Request, context: { params: Promise<{ roomId: string; seatId: string }> }) {
   try {
+    const session = await mutationSession(request, { scope: "room:model-config", limit: 30, windowMs: 60_000 });
     const { roomId, seatId: rawSeatId } = await context.params;
     const seatId = z.coerce.number().int().min(1).max(12).parse(rawSeatId);
     const input = configurationSchema.parse(await request.json());
     await configureModelSeat(
-      roomId.toUpperCase(),
-      request.headers.get("x-host-token") ?? "",
+      parseRoomId(roomId),
+      session.auth.userId,
       seatId,
       input,
     );
@@ -32,9 +34,10 @@ export async function PUT(request: Request, context: { params: Promise<{ roomId:
 
 export async function DELETE(request: Request, context: { params: Promise<{ roomId: string; seatId: string }> }) {
   try {
+    const session = await mutationSession(request, { scope: "room:model-config", limit: 30, windowMs: 60_000 });
     const { roomId, seatId: rawSeatId } = await context.params;
     const seatId = z.coerce.number().int().min(1).max(12).parse(rawSeatId);
-    await clearModelSeat(roomId.toUpperCase(), request.headers.get("x-host-token") ?? "", seatId);
+    await clearModelSeat(parseRoomId(roomId), session.auth.userId, seatId);
     return NextResponse.json({ ok: true });
   } catch (error) {
     return apiError(error);

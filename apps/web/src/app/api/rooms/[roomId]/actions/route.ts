@@ -1,8 +1,9 @@
 import type { GameAction } from "@ai-arena/game-core";
-import { apiError } from "@/server/http";
+import { apiError, parseRoomId } from "@/server/http";
 import { submitRoomAction } from "@/server/rooms/service";
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { mutationSession } from "@/server/auth/http";
 
 const target = z.number().int().min(1).max(12).nullable();
 const actionSchema = z.discriminatedUnion("type", [
@@ -16,17 +17,23 @@ const actionSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("hunter_shoot"), seatId: z.number().int(), targetId: target }),
   z.object({ type: z.literal("badge_transfer"), seatId: z.number().int(), targetId: target }),
 ]);
-const bodySchema = z.object({ action: actionSchema, expectedVersion: z.number().int().nonnegative().optional() });
+const bodySchema = z.object({
+  action: actionSchema,
+  expectedVersion: z.number().int().nonnegative().optional(),
+  mutationId: z.string().uuid(),
+});
 
 export async function POST(request: Request, context: { params: Promise<{ roomId: string }> }) {
   try {
+    const session = await mutationSession(request, { scope: "room:action", limit: 120, windowMs: 60_000 });
     const { roomId } = await context.params;
     const input = bodySchema.parse(await request.json());
     await submitRoomAction(
-      roomId.toUpperCase(),
-      request.headers.get("x-seat-token") ?? "",
+      parseRoomId(roomId),
+      session.auth.userId,
       input.action as GameAction,
       input.expectedVersion,
+      input.mutationId,
     );
     return NextResponse.json({ ok: true });
   } catch (error) {

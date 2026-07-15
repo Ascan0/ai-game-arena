@@ -2,6 +2,7 @@ import { apiError } from "@/server/http";
 import { createRoom, listPublicRooms } from "@/server/rooms/service";
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { mutationSession, sessionJson } from "@/server/auth/http";
 
 export const dynamic = "force-dynamic";
 
@@ -33,8 +34,9 @@ export async function GET() {
 
 export async function POST(request: Request) {
   try {
+    const session = await mutationSession(request, { scope: "room:create", limit: 5, windowMs: 60_000, allowCreate: true });
     const input = createRoomSchema.parse(await request.json());
-    return NextResponse.json(await createRoom(input), { status: 201 });
+    return sessionJson(await createRoom(input, session.auth.userId), session, { status: 201 });
   } catch (error) {
     return apiError(error);
   }

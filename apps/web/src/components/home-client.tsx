@@ -3,6 +3,7 @@
 import { ArrowRight, Bot, BrainCircuit, LoaderCircle, Play, ShieldCheck, Sparkles, Users } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { mutationHeaders } from "@/lib/api-client";
 
 interface RoomSummary {
   id: string;
@@ -11,19 +12,6 @@ interface RoomSummary {
   day: number;
   occupiedHumans: number;
   totalHumans: number;
-}
-
-interface CreatedRoom {
-  roomId: string;
-  hostToken: string;
-  seatToken: string;
-  invites: Array<{ seatId: number; inviteToken: string }>;
-}
-
-function rememberRoom(room: CreatedRoom) {
-  localStorage.setItem(`arena:${room.roomId}:host`, room.hostToken);
-  localStorage.setItem(`arena:${room.roomId}:seat`, room.seatToken);
-  localStorage.setItem(`arena:${room.roomId}:invites`, JSON.stringify(room.invites));
 }
 
 export function HomeClient() {
@@ -44,7 +32,7 @@ export function HomeClient() {
     try {
       const response = await fetch("/api/rooms", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: mutationHeaders(),
         body: JSON.stringify({
           name: "一人即开的模型圆桌",
           hostName: "人类观察员",
@@ -56,7 +44,6 @@ export function HomeClient() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ?? "创建失败");
-      rememberRoom(data);
       window.location.href = `/rooms/${data.roomId}`;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "创建失败");

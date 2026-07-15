@@ -4,6 +4,7 @@ import { MODEL_PROVIDERS } from "@/lib/model-providers";
 import { ArrowLeft, ChevronRight, LoaderCircle, LockKeyhole, Sparkles, Users } from "lucide-react";
 import Link from "next/link";
 import { FormEvent, useState } from "react";
+import { mutationHeaders } from "@/lib/api-client";
 
 export function NewRoomForm() {
   const [humanCount, setHumanCount] = useState(1);
@@ -26,7 +27,7 @@ export function NewRoomForm() {
     try {
       const response = await fetch("/api/rooms", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: mutationHeaders(),
         body: JSON.stringify({
           name: form.get("name"),
           hostName: form.get("hostName"),
@@ -42,9 +43,6 @@ export function NewRoomForm() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ?? "创建失败");
-      localStorage.setItem(`arena:${data.roomId}:host`, data.hostToken);
-      localStorage.setItem(`arena:${data.roomId}:seat`, data.seatToken);
-      localStorage.setItem(`arena:${data.roomId}:invites`, JSON.stringify(data.invites));
       window.location.href = `/rooms/${data.roomId}`;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "创建失败");

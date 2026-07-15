@@ -30,6 +30,7 @@ function finishedRoom(isPublic = true): RoomRecord {
     revision: 0,
     name: "复盘测试",
     isPublic,
+    hostUserId: "host-user",
     hostTokenHash: hashToken("host-token"),
     access: [],
     game,
@@ -62,7 +63,7 @@ describe("safe room replay export", () => {
     expect(publicReplay.view.seats.every((seat) => seat.role)).toBe(true);
     expect(JSON.stringify(publicReplay)).not.toContain("绝不能进入复盘导出");
 
-    const hostReplay = await getRoomReplay("REPLAY01", null, "host-token");
+    const hostReplay = await getRoomReplay("REPLAY01", "host-user");
     expect(hostReplay.actions).toHaveLength(hostReplay.actionCount);
     expect(JSON.stringify(hostReplay)).not.toContain("agentMemories");
   });
@@ -71,6 +72,6 @@ describe("safe room replay export", () => {
     const { getRoomRepository } = await import("./repository");
     await getRoomRepository().create(finishedRoom(false));
     await expect(getRoomReplay("REPLAY01")).rejects.toThrow("无复盘权限");
-    await expect(getRoomReplay("REPLAY01", null, "host-token")).resolves.toMatchObject({ replayVerified: true });
+    await expect(getRoomReplay("REPLAY01", "host-user")).resolves.toMatchObject({ replayVerified: true });
   });
 });

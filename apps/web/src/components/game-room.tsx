@@ -1,6 +1,7 @@
 "use client";
 
 import { MODEL_PROVIDERS } from "@/lib/model-providers";
+import { mutationHeaders } from "@/lib/api-client";
 import type { ActionRequest, GameAction, GameEvent, GameView, Role } from "@ai-arena/game-core";
 import {
   Activity,
@@ -44,6 +45,7 @@ interface RoomResponse {
   view: GameView;
   viewerSeatId: number | null;
   isHost: boolean;
+  inviteAvailableSeatIds: number[];
   modelConfigurations: ModelConfiguration[];
   automation: {
     pending: boolean;
@@ -106,8 +108,6 @@ function latestPublicSpeech(events: GameEvent[], seatId: number): string | null 
 
 export function GameRoom({ roomId }: { roomId: string }) {
   const [data, setData] = useState<RoomResponse | null>(null);
-  const [seatToken, setSeatToken] = useState("");
-  const [hostToken, setHostToken] = useState("");
   const [inviteToken, setInviteToken] = useState("");
   const [hydrated, setHydrated] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -115,12 +115,30 @@ export function GameRoom({ roomId }: { roomId: string }) {
   const [speech, setSpeech] = useState("");
   const [selectedTarget, setSelectedTarget] = useState<number | null>(null);
   const [copied, setCopied] = useState<number | null>(null);
+  const [generatedInvite, setGeneratedInvite] = useState<{ seatId: number; url: string } | null>(null);
 
   useEffect(() => {
-    queueMicrotask(() => {
-      setSeatToken(localStorage.getItem(`arena:${roomId}:seat`) ?? "");
-      setHostToken(localStorage.getItem(`arena:${roomId}:host`) ?? "");
-      setInviteToken(new URLSearchParams(window.location.search).get("invite") ?? "");
+    queueMicrotask(async () => {
+      const fragmentInvite = new URLSearchParams(window.location.hash.slice(1)).get("invite");
+      setInviteToken(fragmentInvite ?? new URLSearchParams(window.location.search).get("invite") ?? "");
+      const legacyHostToken = localStorage.getItem(`arena:${roomId}:host`) ?? undefined;
+      const legacySeatToken = localStorage.getItem(`arena:${roomId}:seat`) ?? undefined;
+      if (legacyHostToken || legacySeatToken) {
+        try {
+          const response = await fetch(`/api/rooms/${roomId}/claim`, {
+            method: "POST",
+            headers: mutationHeaders(),
+            body: JSON.stringify({ legacyHostToken, legacySeatToken }),
+          });
+          if (response.ok) {
+            localStorage.removeItem(`arena:${roomId}:host`);
+            localStorage.removeItem(`arena:${roomId}:seat`);
+            localStorage.removeItem(`arena:${roomId}:invites`);
+          }
+        } catch {
+          // 旧版凭据迁移失败时保留原值，方便用户稍后重试。
+        }
+      }
       setHydrated(true);
     });
   }, [roomId]);
@@ -130,7 +148,6 @@ export function GameRoom({ roomId }: { roomId: string }) {
     try {
       const response = await fetch(`/api/rooms/${roomId}`, {
         cache: "no-store",
-        headers: { ...(seatToken ? { "x-seat-token": seatToken } : {}), ...(hostToken ? { "x-host-token": hostToken } : {}) },
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error ?? "读取牌局失败");
@@ -139,7 +156,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "读取牌局失败");
     }
-  }, [hostToken, hydrated, roomId, seatToken]);
+  }, [hydrated, roomId]);
 
   useEffect(() => {
     const initial = window.setTimeout(() => void refresh(), 0);
@@ -149,6 +166,17 @@ export function GameRoom({ roomId }: { roomId: string }) {
       window.clearInterval(timer);
     };
   }, [refresh]);
+
+  useEffect(() => {
+    if (!hydrated || !data?.viewerSeatId) return;
+    const heartbeat = () => fetch(`/api/rooms/${roomId}/heartbeat`, {
+      method: "POST",
+      headers: mutationHeaders(false),
+    }).catch(() => undefined);
+    void heartbeat();
+    const timer = window.setInterval(() => void heartbeat(), 15_000);
+    return () => window.clearInterval(timer);
+  }, [data?.viewerSeatId, hydrated, roomId]);
 
   const ownSeat = useMemo(
     () => data?.view.seats.find((seat) => seat.id === data.viewerSeatId) ?? null,
@@ -162,15 +190,14 @@ export function GameRoom({ roomId }: { roomId: string }) {
     try {
       const response = await fetch(`/api/rooms/${roomId}/join`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: mutationHeaders(),
         body: JSON.stringify({ inviteToken, playerName }),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error ?? "入座失败");
-      localStorage.setItem(`arena:${roomId}:seat`, body.seatToken);
-      setSeatToken(body.seatToken);
       setInviteToken("");
       window.history.replaceState({}, "", `/rooms/${roomId}`);
+      await refresh();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "入座失败");
     } finally {
@@ -178,16 +205,13 @@ export function GameRoom({ roomId }: { roomId: string }) {
     }
   }
 
-  async function post(path: string, body?: unknown, useSeat = false) {
+  async function post(path: string, body?: unknown) {
     setBusy(true);
     setError("");
     try {
       const response = await fetch(`/api/rooms/${roomId}/${path}`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(useSeat ? { "x-seat-token": seatToken } : { "x-host-token": hostToken }),
-        },
+        headers: mutationHeaders(),
         body: body ? JSON.stringify(body) : undefined,
       });
       const result = await response.json();
@@ -203,7 +227,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
   }
 
   async function submitAction(action: GameAction) {
-    await post("actions", { action, expectedVersion: data?.view.version }, true);
+    await post("actions", { action, expectedVersion: data?.view.version, mutationId: crypto.randomUUID() });
   }
 
   async function saveModelConfiguration(seatIds: number[], input: {
@@ -220,7 +244,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
       for (const seatId of seatIds) {
         const response = await fetch(`/api/rooms/${roomId}/models/${seatId}`, {
           method: "PUT",
-          headers: { "Content-Type": "application/json", "x-host-token": hostToken },
+          headers: mutationHeaders(),
           body: JSON.stringify(input),
         });
         const body = await response.json();
@@ -241,7 +265,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
     try {
       const response = await fetch(`/api/rooms/${roomId}/models/${seatId}`, {
         method: "DELETE",
-        headers: { "x-host-token": hostToken },
+        headers: mutationHeaders(false),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error ?? `清除 ${seatId} 号模型失败`);
@@ -257,12 +281,9 @@ export function GameRoom({ roomId }: { roomId: string }) {
     if (!window.confirm("确定删除这个房间吗？加密保存的所有模型 API Key 和对局数据都会永久删除。")) return;
     setBusy(true);
     try {
-      const response = await fetch(`/api/rooms/${roomId}`, { method: "DELETE", headers: { "x-host-token": hostToken } });
+      const response = await fetch(`/api/rooms/${roomId}`, { method: "DELETE", headers: mutationHeaders(false) });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error ?? "删除房间失败");
-      localStorage.removeItem(`arena:${roomId}:host`);
-      localStorage.removeItem(`arena:${roomId}:seat`);
-      localStorage.removeItem(`arena:${roomId}:invites`);
       window.location.assign("/");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "删除房间失败");
@@ -276,7 +297,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
     try {
       const response = await fetch(`/api/rooms/${roomId}`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json", "x-host-token": hostToken },
+        headers: mutationHeaders(),
         body: JSON.stringify({ maxTurns, maxTokens }),
       });
       const body = await response.json();
@@ -295,10 +316,6 @@ export function GameRoom({ roomId }: { roomId: string }) {
     try {
       const response = await fetch(`/api/rooms/${roomId}/replay`, {
         cache: "no-store",
-        headers: {
-          ...(seatToken ? { "x-seat-token": seatToken } : {}),
-          ...(hostToken ? { "x-host-token": hostToken } : {}),
-        },
       });
       if (!response.ok) {
         const body = await response.json();
@@ -329,18 +346,37 @@ export function GameRoom({ roomId }: { roomId: string }) {
     }
   }
 
-  function copyInvite(seatId: number, token: string) {
-    const url = `${window.location.origin}/rooms/${roomId}?invite=${encodeURIComponent(token)}`;
-    void navigator.clipboard.writeText(url);
-    setCopied(seatId);
-    window.setTimeout(() => setCopied(null), 1400);
+  async function copyInvite(seatId: number) {
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch(`/api/rooms/${roomId}/invites/${seatId}`, {
+        method: "POST",
+        headers: mutationHeaders(false),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error ?? "生成邀请失败");
+      const url = `${window.location.origin}/rooms/${roomId}#invite=${encodeURIComponent(body.inviteToken)}`;
+      setGeneratedInvite({ seatId, url });
+      try {
+        await navigator.clipboard.writeText(url);
+        setCopied(seatId);
+        window.setTimeout(() => setCopied(null), 1400);
+      } catch {
+        // 页面内仍会展示完整链接，剪贴板权限不是分享邀请的前置条件。
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "生成邀请失败");
+    } finally {
+      setBusy(false);
+    }
   }
 
   if (!hydrated || !data) {
     return <main className="room-loading"><LoaderCircle className="spin" /><span>{error || "正在进入圆桌…"}</span></main>;
   }
 
-  if (inviteToken && !seatToken) {
+  if (inviteToken && !data.viewerSeatId) {
     return (
       <main className="join-shell">
         <div className="join-card">
@@ -359,7 +395,6 @@ export function GameRoom({ roomId }: { roomId: string }) {
   }
 
   if (data.view.status === "lobby") {
-    const storedInvites = hostToken ? JSON.parse(localStorage.getItem(`arena:${roomId}:invites`) ?? "[]") as Array<{ seatId: number; inviteToken: string }> : [];
     const modelsReady = data.modelConfigurations.every((configuration) => configuration.configured);
     return (
       <main className="lobby-shell">
@@ -382,18 +417,29 @@ export function GameRoom({ roomId }: { roomId: string }) {
           </section>
           <section className="lobby-seats">
             {data.view.seats.map((seat) => {
-              const invite = storedInvites.find((item) => item.seatId === seat.id);
+              const canInvite = data.isHost && data.inviteAvailableSeatIds.includes(seat.id);
               const modelConfiguration = data.modelConfigurations.find((item) => item.seatId === seat.id);
               const ready = seat.controller === "llm" ? modelConfiguration?.configured : seat.connected;
               return <div className={`lobby-seat ${ready ? "occupied" : ""}`} key={seat.id}>
                 <span className="seat-index">{String(seat.id).padStart(2, "0")}</span>
                 <span className="seat-controller">{controllerIcon(seat.controller)}</span>
                 <div><strong>{seat.name}</strong><small>{controllerLabel(seat.controller)} · {seat.controller === "llm" ? (ready ? `${modelConfiguration?.provider} / ${modelConfiguration?.model}` : "等待 API 配置") : (seat.connected ? "已就绪" : "等待加入")}</small></div>
-                {invite && <button aria-label={`复制 ${seat.id} 号邀请`} onClick={() => copyInvite(seat.id, invite.inviteToken)}>{copied === seat.id ? <Check size={15} /> : <Copy size={15} />}</button>}
+                {canInvite && <button aria-label={`生成并复制 ${seat.id} 号邀请`} disabled={busy} onClick={() => void copyInvite(seat.id)}>{copied === seat.id ? <Check size={15} /> : <Copy size={15} />}</button>}
                 {ready && <Check size={15} className="ready-check" />}
               </div>;
             })}
           </section>
+          {generatedInvite && <section className="invite-share-panel" aria-label="一次性邀请链接">
+            <div><strong>{String(generatedInvite.seatId).padStart(2, "0")} 号席邀请已生成</strong><small>重新生成会立即使上一条邀请失效。</small></div>
+            <input aria-label="邀请链接" readOnly value={generatedInvite.url} onFocus={(event) => event.currentTarget.select()} />
+            <button type="button" onClick={() => {
+              void navigator.clipboard.writeText(generatedInvite.url).then(() => {
+                setCopied(generatedInvite.seatId);
+                window.setTimeout(() => setCopied(null), 1400);
+              }).catch(() => undefined);
+            }}>{copied === generatedInvite.seatId ? <Check size={15} /> : <Copy size={15} />} {copied === generatedInvite.seatId ? "已复制" : "复制"}</button>
+            <button type="button" className="quiet" onClick={() => setGeneratedInvite(null)}>关闭</button>
+          </section>}
           {data.isHost && data.modelConfigurations.length > 0 && <ModelSetupPanel
             configurations={data.modelConfigurations}
             seats={data.view.seats}

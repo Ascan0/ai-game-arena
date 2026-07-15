@@ -43,6 +43,8 @@ import {
 } from "./service";
 import { createMemoryRoomRepository, setRoomRepositoryForTests } from "./repository";
 
+const HOST_USER_ID = "automation-host";
+
 describe("background model turns", () => {
   beforeEach(() => {
     vi.stubEnv("NODE_ENV", "test");
@@ -60,16 +62,16 @@ describe("background model turns", () => {
       llmCount: 11,
       isPublic: false,
       seed: "background-seed",
-    });
+    }, HOST_USER_ID);
     for (let seatId = 2; seatId <= 12; seatId += 1) {
-      await configureModelSeat(created.roomId, created.hostToken, seatId, {
+      await configureModelSeat(created.roomId, HOST_USER_ID, seatId, {
         provider: "openai",
         model: "test-model",
         apiKey: "sk-test-background",
         temperature: 0.4,
       });
     }
-    await startRoom(created.roomId, created.hostToken);
+    await startRoom(created.roomId, HOST_USER_ID);
     // The room service uses the injected repository; fetch it through the public getter.
     const { getRoomRepository } = await import("./repository");
     const activeRepository = getRoomRepository();
@@ -77,7 +79,7 @@ describe("background model turns", () => {
     expect(job).not.toBeNull();
     await processAutomationJob(job!, "test-worker");
 
-    const view = await getRoomView(created.roomId, created.seatToken, created.hostToken);
+    const view = await getRoomView(created.roomId, HOST_USER_ID);
     expect(completeTurn).toHaveBeenCalledTimes(1);
     expect(view.modelRuns.at(-1)).toMatchObject({
       status: "success",
@@ -101,6 +103,7 @@ describe("background model turns", () => {
       revision: 0,
       name: "stale",
       isPublic: false,
+      hostUserId: HOST_USER_ID,
       hostTokenHash: "x",
       access: [],
       game: {
@@ -136,16 +139,16 @@ describe("background model turns", () => {
       seed: "budget-seed",
       maxModelTurns: 10,
       maxModelTokens: 10_000,
-    });
+    }, HOST_USER_ID);
     for (let seatId = 2; seatId <= 12; seatId += 1) {
-      await configureModelSeat(created.roomId, created.hostToken, seatId, {
+      await configureModelSeat(created.roomId, HOST_USER_ID, seatId, {
         provider: "openai",
         model: "test-model",
         apiKey: "sk-test-budget",
         temperature: 0.4,
       });
     }
-    await startRoom(created.roomId, created.hostToken);
+    await startRoom(created.roomId, HOST_USER_ID);
     const { getRoomRepository } = await import("./repository");
     const repository = getRoomRepository();
     const room = await repository.get(created.roomId);
@@ -155,13 +158,13 @@ describe("background model turns", () => {
 
     const job = await repository.claimJob("budget-worker", 90_000);
     await processAutomationJob(job!, "budget-worker");
-    let view = await getRoomView(created.roomId, created.seatToken, created.hostToken);
+    let view = await getRoomView(created.roomId, HOST_USER_ID);
     expect(completeTurn).not.toHaveBeenCalled();
     expect(view.automation.blocked?.message).toBe("房间模型调用预算已耗尽");
     expect(await repository.queueDepth()).toBe(0);
 
-    await updateModelBudget(created.roomId, created.hostToken, 11, 20_000);
-    view = await getRoomView(created.roomId, created.seatToken, created.hostToken);
+    await updateModelBudget(created.roomId, HOST_USER_ID, 11, 20_000);
+    view = await getRoomView(created.roomId, HOST_USER_ID);
     expect(view.automation.blocked).toBeNull();
     expect(view.modelBudget).toMatchObject({ maxTurns: 11, maxTokens: 20_000, turnsStarted: 10 });
     expect(await repository.queueDepth()).toBe(1);
