@@ -1,4 +1,4 @@
-import type { GameState, GameView } from "@ai-arena/game-core";
+import type { GameAction, GameState, GameView } from "@ai-arena/game-core";
 
 export interface SeatAccess {
   seatId: number;
@@ -84,6 +84,13 @@ export interface ModelBudget {
   outputTokens: number;
 }
 
+export interface AgentMemory {
+  seatId: number;
+  summary: string;
+  sourceGameVersion: number;
+  updatedAt: string;
+}
+
 export interface RoomRecord {
   id: string;
   revision: number;
@@ -95,9 +102,23 @@ export interface RoomRecord {
   modelCredentials: SeatModelCredential[];
   modelRuns: ModelRunLog[];
   modelBudget: ModelBudget;
+  agentMemories: AgentMemory[];
+  replayInitialGame: GameState | null;
+  actionHistory: GameAction[];
   automationBlock: AutomationBlock | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface RoomReplayResponse {
+  schemaVersion: 1;
+  exportedAt: string;
+  room: RoomSummary;
+  seed: string;
+  view: GameView;
+  replayVerified: boolean;
+  actionCount: number;
+  actions?: GameAction[];
 }
 
 export interface RoomSummary {

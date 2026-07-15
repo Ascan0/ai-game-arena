@@ -6,6 +6,7 @@ export interface ModelTurnInput {
   profile: ModelProfile;
   credentials: ModelCredentials;
   strategy?: string;
+  memory?: string;
   seatName: string;
   signal?: AbortSignal;
 }
@@ -27,6 +28,7 @@ export interface ModelTurnResult {
   model: string;
   latencyMs: number;
   usage?: ModelUsage;
+  memory?: string;
 }
 
 export interface ModelGateway {

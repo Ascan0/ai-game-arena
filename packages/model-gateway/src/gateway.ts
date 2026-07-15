@@ -1,5 +1,5 @@
 import { AnthropicAdapter, GeminiAdapter, OpenAICompatibleAdapter } from "./adapters";
-import { buildSystemPrompt, buildTurnPrompt, parseModelAction } from "./prompt";
+import { buildSystemPrompt, buildTurnPrompt, parseModelTurnOutput } from "./prompt";
 import type { ModelGateway, ModelTurnInput, ModelTurnResult, ProviderAdapter } from "./types";
 
 export class DefaultModelGateway implements ModelGateway {
@@ -14,7 +14,7 @@ export class DefaultModelGateway implements ModelGateway {
     if (!adapter) throw new Error(`不支持模型提供商：${input.profile.provider}`);
     const startedAt = performance.now();
     const system = buildSystemPrompt(input.view, input.request.seatId);
-    const prompt = buildTurnPrompt(input.view, input.request, input.seatName, input.strategy);
+    const prompt = buildTurnPrompt(input.view, input.request, input.seatName, input.strategy, input.memory);
     let response = await adapter.generate({
       model: input.profile.model,
       apiKey: input.credentials.apiKey,
@@ -24,9 +24,9 @@ export class DefaultModelGateway implements ModelGateway {
       prompt,
       signal: input.signal,
     });
-    let action;
+    let output;
     try {
-      action = parseModelAction(response.text, input.request);
+      output = parseModelTurnOutput(response.text, input.request);
     } catch (error) {
       const reason = error instanceof Error ? error.message.slice(0, 160) : "输出无法解析";
       const repaired = await adapter.generate({
@@ -45,10 +45,11 @@ export class DefaultModelGateway implements ModelGateway {
           outputTokens: (response.usage?.outputTokens ?? 0) + (repaired.usage?.outputTokens ?? 0) || undefined,
         },
       };
-      action = parseModelAction(response.text, input.request);
+      output = parseModelTurnOutput(response.text, input.request);
     }
     return {
-      action,
+      action: output.action,
+      memory: output.memory,
       rawText: response.text,
       provider: input.profile.provider,
       model: input.profile.model,

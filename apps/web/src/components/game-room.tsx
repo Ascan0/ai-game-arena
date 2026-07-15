@@ -10,6 +10,7 @@ import {
   Check,
   Copy,
   Crown,
+  Download,
   Eye,
   KeyRound,
   LoaderCircle,
@@ -288,6 +289,34 @@ export function GameRoom({ roomId }: { roomId: string }) {
     }
   }
 
+  async function downloadReplay() {
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch(`/api/rooms/${roomId}/replay`, {
+        cache: "no-store",
+        headers: {
+          ...(seatToken ? { "x-seat-token": seatToken } : {}),
+          ...(hostToken ? { "x-host-token": hostToken } : {}),
+        },
+      });
+      if (!response.ok) {
+        const body = await response.json();
+        throw new Error(body.error ?? "导出复盘失败");
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `ai-arena-${roomId}-replay.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "导出复盘失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function actionWithTarget(request: ActionRequest, targetId: number | null): GameAction | null {
     switch (request.type) {
       case "wolf_vote": return { type: request.type, seatId: request.seatId, targetId };
@@ -466,7 +495,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
       </div>}
 
       {error && <div className="game-error" role="alert">{error}</div>}
-      {data.view.status === "ended" && <div className="result-banner"><small>FINAL VERDICT</small><strong>{data.view.winner === "good" ? "好人胜利" : data.view.winner === "wolves" ? "狼人胜利" : "平局"}</strong><span>{data.view.winningReason}</span><Link href="/rooms/new">再开一局</Link></div>}
+      {data.view.status === "ended" && <div className="result-banner"><small>FINAL VERDICT</small><strong>{data.view.winner === "good" ? "好人胜利" : data.view.winner === "wolves" ? "狼人胜利" : "平局"}</strong><span>{data.view.winningReason}</span><div className="result-actions"><button disabled={busy} onClick={() => void downloadReplay()}><Download size={15} /> 导出复盘</button><Link href="/rooms/new">再开一局</Link></div></div>}
     </main>
   );
 }

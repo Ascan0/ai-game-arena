@@ -25,6 +25,7 @@ const completeTurn = vi.fn(async (input: { request: import("@ai-arena/game-core"
     model: profile.model,
     latencyMs: 12,
     usage: { inputTokens: 100, outputTokens: 20 },
+    memory: "怀疑03号，需要继续核对其票型。",
   };
 });
 
@@ -84,6 +85,10 @@ describe("background model turns", () => {
       inputTokens: 100,
       outputTokens: 20,
     });
+    const stored = await activeRepository.get(created.roomId);
+    expect(stored?.agentMemories).toContainEqual(expect.objectContaining({ seatId: job!.seatId, summary: expect.stringContaining("核对") }));
+    expect(JSON.stringify(view)).not.toContain("怀疑03号");
+    expect(stored?.actionHistory).toHaveLength(1);
     expect(activeRepository.kind).toBe("memory");
   });
 
@@ -108,6 +113,9 @@ describe("background model turns", () => {
       modelCredentials: [],
       modelRuns: [],
       modelBudget: { maxTurns: 300, maxTokens: 2_000_000, turnsStarted: 0, inputTokens: 0, outputTokens: 0 },
+      agentMemories: [],
+      replayInitialGame: null,
+      actionHistory: [],
       automationBlock: null,
       createdAt: now,
       updatedAt: now,

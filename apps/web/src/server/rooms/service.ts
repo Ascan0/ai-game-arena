@@ -6,6 +6,7 @@ import {
   getActionRequests,
   projectGame,
   startGame,
+  replayGame,
   type ControllerType,
   type GameAction,
   type ModelProfile,
@@ -23,6 +24,7 @@ import type {
   RoomRecord,
   RoomSummary,
   RoomViewResponse,
+  RoomReplayResponse,
   SeatModelCredential,
 } from "./types";
 
@@ -82,7 +84,19 @@ function normalizeRoom(room: RoomRecord): RoomRecord {
     inputTokens: room.modelRuns.reduce((sum, run) => sum + (run.inputTokens ?? 0), 0),
     outputTokens: room.modelRuns.reduce((sum, run) => sum + (run.outputTokens ?? 0), 0),
   };
+  room.agentMemories ??= [];
+  room.replayInitialGame ??= null;
+  room.actionHistory ??= [];
   return room;
+}
+
+function applyRecordedAction(room: RoomRecord, action: GameAction): void {
+  room.game = applyAction(room.game, action);
+  room.actionHistory.push(structuredClone(action));
+}
+
+function memoryFor(room: RoomRecord, seatId: number): string | undefined {
+  return room.agentMemories.find((memory) => memory.seatId === seatId)?.summary;
 }
 
 function allHumansConnected(room: RoomRecord): boolean {
@@ -104,7 +118,7 @@ function prepareAutomation(room: RoomRecord): NewAutomationJob | null {
     if (!request) return null;
     const seat = room.game.seats.find((item) => item.id === request.seatId)!;
     if (seat.controller === "bot") {
-      room.game = applyAction(room.game, chooseBotAction(room.game, request));
+      applyRecordedAction(room, chooseBotAction(room.game, request));
       continue;
     }
     if (!seat.model || !credentialFor(room, seat.id)) {
@@ -219,9 +233,21 @@ export async function processAutomationJob(job: AutomationJob, workerId: string)
         baseUrl: credential.baseUrl,
       },
       strategy: credential.strategy,
+      memory: memoryFor(room, seat.id),
       seatName: seat.name,
     });
-    room.game = applyAction(room.game, result.action);
+    applyRecordedAction(room, result.action);
+    if (result.memory) {
+      room.agentMemories = [
+        ...room.agentMemories.filter((memory) => memory.seatId !== seat.id),
+        {
+          seatId: seat.id,
+          summary: result.memory,
+          sourceGameVersion: room.game.version,
+          updatedAt: new Date().toISOString(),
+        },
+      ];
+    }
     room.automationBlock = null;
     room.modelRuns.push({
       seatId: seat.id,
@@ -321,11 +347,15 @@ export async function createRoom(options: CreateRoomOptions): Promise<CreatedRoo
       inputTokens: 0,
       outputTokens: 0,
     },
+    agentMemories: [],
+    replayInitialGame: null,
+    actionHistory: [],
     automationBlock: null,
     createdAt: now,
     updatedAt: now,
   };
   if (options.autoStart && allHumansConnected(room) && allModelsConfigured(room)) {
+    room.replayInitialGame = structuredClone(room.game);
     room.game = startGame(room.game);
   }
   const job = prepareAutomation(room);
@@ -361,6 +391,8 @@ export async function startRoom(id: string, hostToken: string): Promise<void> {
   if (!allHumansConnected(room)) throw new Error("仍有人类席位未入座");
   if (!allModelsConfigured(room)) throw new Error("仍有模型席位未配置 API");
   const revision = room.revision;
+  room.replayInitialGame = structuredClone(room.game);
+  room.actionHistory = [];
   room.game = startGame(room.game);
   await saveUpdated(room, revision);
 }
@@ -409,7 +441,7 @@ export async function submitRoomAction(
   if (expectedVersion !== undefined && room.game.version !== expectedVersion) throw new Error("GAME_VERSION_CONFLICT");
   if (action.seatId !== seatId) throw new Error("不能替其他席位行动");
   const revision = room.revision;
-  room.game = applyAction(room.game, action);
+  applyRecordedAction(room, action);
   await saveUpdated(room, revision);
 }
 
@@ -523,4 +555,42 @@ export async function updateModelBudget(
     room.automationBlock = null;
   }
   await saveUpdated(room, room.revision);
+}
+
+function replayMatches(room: RoomRecord): boolean {
+  if (!room.replayInitialGame) return false;
+  try {
+    const replayed = replayGame(room.replayInitialGame, room.actionHistory);
+    return replayed.version === room.game.version
+      && replayed.phase === room.game.phase
+      && replayed.status === room.game.status
+      && replayed.winner === room.game.winner
+      && replayed.seats.every((seat, index) => seat.alive === room.game.seats[index]?.alive && seat.role === room.game.seats[index]?.role);
+  } catch {
+    return false;
+  }
+}
+
+export async function getRoomReplay(
+  id: string,
+  seatToken?: string | null,
+  hostToken?: string | null,
+): Promise<RoomReplayResponse> {
+  const found = await getRoomRepository().get(id);
+  const room = found ? normalizeRoom(found) : null;
+  if (!room) throw new Error("房间不存在");
+  if (room.game.status !== "ended") throw new Error("游戏尚未结束");
+  const seatId = seatIdForToken(room, seatToken);
+  const isHost = tokenMatches(hostToken, room.hostTokenHash);
+  if (!room.isPublic && !seatId && !isHost) throw new Error("无复盘权限");
+  return {
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    room: summarize(room),
+    seed: room.game.seed,
+    view: projectGame(room.game, seatId, isHost),
+    replayVerified: replayMatches(room),
+    actionCount: room.actionHistory.length,
+    actions: isHost ? structuredClone(room.actionHistory) : undefined,
+  };
 }
