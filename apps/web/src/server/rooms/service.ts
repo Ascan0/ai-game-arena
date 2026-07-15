@@ -6,7 +6,6 @@ import {
   getActionRequests,
   projectGame,
   startGame,
-  replayGame,
   type ControllerType,
   type GameAction,
   type ModelProfile,
@@ -15,6 +14,7 @@ import { createModelGateway } from "@ai-arena/model-gateway";
 import { decryptApiKey, encryptApiKey } from "../model-credentials";
 import { validateProviderConfig } from "../model-config";
 import { getRoomRepository } from "./repository";
+import { buildMatchArchive, replayMatches } from "./archive";
 import { createToken, hashToken, tokenMatches } from "./tokens";
 import type {
   AutomationJob,
@@ -25,6 +25,11 @@ import type {
   RoomSummary,
   RoomViewResponse,
   RoomReplayResponse,
+  MatchReplayResponse,
+  MatchArchive,
+  MatchSummaryResponse,
+  ModelProfileDetail,
+  ModelProfileStats,
   RoomStreamCursor,
   SeatModelCredential,
 } from "./types";
@@ -179,7 +184,7 @@ async function saveUpdated(room: RoomRecord, previousRevision: number): Promise<
   const job = prepareAutomation(room);
   room.revision = previousRevision + 1;
   room.updatedAt = new Date().toISOString();
-  await getRoomRepository().save(room, previousRevision, job);
+  await getRoomRepository().save(room, previousRevision, job, buildMatchArchive(room));
   publishRoomRevision(room.id, room.revision);
   if (job) wakeAutomationWorker();
 }
@@ -531,7 +536,7 @@ export async function advanceRoom(id: string, actorUserId: string, force = false
   if (room.game.version !== versionBefore) {
     room.revision += 1;
     room.updatedAt = new Date().toISOString();
-    await repository.save(room, room.revision - 1, job);
+    await repository.save(room, room.revision - 1, job, buildMatchArchive(room));
     publishRoomRevision(room.id, room.revision);
   } else if (job) {
     await repository.enqueue(job);
@@ -696,20 +701,6 @@ export async function updateModelBudget(
   await saveUpdated(room, room.revision);
 }
 
-function replayMatches(room: RoomRecord): boolean {
-  if (!room.replayInitialGame) return false;
-  try {
-    const replayed = replayGame(room.replayInitialGame, room.actionHistory);
-    return replayed.version === room.game.version
-      && replayed.phase === room.game.phase
-      && replayed.status === room.game.status
-      && replayed.winner === room.game.winner
-      && replayed.seats.every((seat, index) => seat.alive === room.game.seats[index]?.alive && seat.role === room.game.seats[index]?.role);
-  } catch {
-    return false;
-  }
-}
-
 export async function getRoomReplay(
   id: string,
   actorUserId?: string | null,
@@ -731,4 +722,93 @@ export async function getRoomReplay(
     actionCount: room.actionHistory.length,
     actions: actorIsHost ? structuredClone(room.actionHistory) : undefined,
   };
+}
+
+function encodeHistoryCursor(cursor: { endedAt: string; id: string } | null): string | null {
+  return cursor ? Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url") : null;
+}
+
+function decodeHistoryCursor(value?: string): { endedAt: string; id: string } | undefined {
+  if (!value) return undefined;
+  if (value.length > 300) throw new Error("历史游标不合法");
+  try {
+    const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as { endedAt?: unknown; id?: unknown };
+    if (typeof parsed.endedAt !== "string" || !Number.isFinite(Date.parse(parsed.endedAt))
+      || typeof parsed.id !== "string" || !/^[A-Z0-9]{6,12}$/.test(parsed.id)) throw new Error();
+    return { endedAt: parsed.endedAt, id: parsed.id };
+  } catch {
+    throw new Error("历史游标不合法");
+  }
+}
+
+function matchSummary(archive: MatchArchive, actorUserId?: string | null): MatchSummaryResponse {
+  const mySeatIds = new Set(archive.participants.filter((participant) => participant.userId === actorUserId).map((participant) => participant.seatId));
+  return {
+    id: archive.id,
+    name: archive.name,
+    isPublic: archive.isPublic,
+    createdAt: archive.createdAt,
+    endedAt: archive.endedAt,
+    winner: archive.winner,
+    winningReason: archive.winningReason,
+    day: archive.day,
+    replayVerified: archive.replayVerified,
+    actionCount: archive.actionCount,
+    seats: structuredClone(archive.seats),
+    myResults: archive.seats.filter((seat) => mySeatIds.has(seat.seatId)).map((seat) => ({ seatId: seat.seatId, result: seat.result })),
+  };
+}
+
+export async function listMatchHistory(options: {
+  scope: "public" | "mine";
+  actorUserId?: string | null;
+  cursor?: string;
+  limit: number;
+}): Promise<{ matches: MatchSummaryResponse[]; nextCursor: string | null }> {
+  if (options.scope === "mine" && !options.actorUserId) throw new Error("未登录或会话已过期");
+  const page = await getRoomRepository().listMatchArchives({
+    limit: options.limit,
+    publicOnly: options.scope === "public",
+    userId: options.scope === "mine" ? options.actorUserId! : undefined,
+    before: decodeHistoryCursor(options.cursor),
+  });
+  return {
+    matches: page.archives.map((archive) => matchSummary(archive, options.actorUserId)),
+    nextCursor: encodeHistoryCursor(page.nextCursor),
+  };
+}
+
+export async function getMatchReplay(id: string, actorUserId?: string | null): Promise<MatchReplayResponse> {
+  const archive = await getRoomRepository().getMatchArchive(id);
+  if (!archive) throw new Error("复盘不存在");
+  const canAccess = archive.isPublic || archive.hostUserId === actorUserId
+    || archive.participants.some((participant) => participant.userId === actorUserId);
+  if (!canAccess) throw new Error("无复盘权限");
+  return structuredClone({
+    schemaVersion: archive.schemaVersion,
+    id: archive.id,
+    name: archive.name,
+    isPublic: archive.isPublic,
+    createdAt: archive.createdAt,
+    endedAt: archive.endedAt,
+    winner: archive.winner,
+    winningReason: archive.winningReason,
+    day: archive.day,
+    seed: archive.seed,
+    replayVerified: archive.replayVerified,
+    actionCount: archive.actionCount,
+    rules: archive.rules,
+    seats: archive.seats,
+    publicEvents: archive.publicEvents,
+  });
+}
+
+export async function listModelProfiles(limit = 50): Promise<ModelProfileStats[]> {
+  return getRoomRepository().listModelProfiles(limit);
+}
+
+export async function getModelProfile(profileId: string): Promise<ModelProfileDetail> {
+  const profile = await getRoomRepository().getModelProfile(profileId);
+  if (!profile) throw new Error("模型档案不存在");
+  return profile;
 }

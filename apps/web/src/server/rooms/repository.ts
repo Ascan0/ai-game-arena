@@ -2,7 +2,18 @@ import "server-only";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import postgres from "postgres";
-import type { AutomationJob, NewAutomationJob, RoomRecord, RoomRepository } from "./types";
+import type {
+  AutomationJob,
+  MatchArchive,
+  MatchArchiveCursor,
+  MatchArchivePage,
+  MatchSummaryResponse,
+  ModelProfileDetail,
+  ModelProfileStats,
+  NewAutomationJob,
+  RoomRecord,
+  RoomRepository,
+} from "./types";
 
 function materializeJob(job: NewAutomationJob): AutomationJob {
   const now = new Date().toISOString();
@@ -16,10 +27,69 @@ function materializeJob(job: NewAutomationJob): AutomationJob {
   };
 }
 
+function beforeCursor(archive: MatchArchive, cursor?: MatchArchiveCursor): boolean {
+  return !cursor || archive.endedAt < cursor.endedAt || (archive.endedAt === cursor.endedAt && archive.id < cursor.id);
+}
+
+function safeMatchSummary(archive: MatchArchive): MatchSummaryResponse {
+  return {
+    id: archive.id,
+    name: archive.name,
+    isPublic: archive.isPublic,
+    createdAt: archive.createdAt,
+    endedAt: archive.endedAt,
+    winner: archive.winner,
+    winningReason: archive.winningReason,
+    day: archive.day,
+    replayVerified: archive.replayVerified,
+    actionCount: archive.actionCount,
+    seats: structuredClone(archive.seats),
+    myResults: [],
+  };
+}
+
+function modelStatsFromArchives(archives: MatchArchive[]): ModelProfileStats[] {
+  const profiles = new Map<string, Omit<ModelProfileStats, "winRate" | "averageLatencyMs"> & { latencyMs: number }>();
+  for (const archive of archives) {
+    if (!archive.isPublic || !archive.replayVerified) continue;
+    for (const seat of archive.seats) {
+      if (seat.controller !== "llm" || !seat.profileId || !seat.provider || !seat.model) continue;
+      const current = profiles.get(seat.profileId) ?? {
+        profileId: seat.profileId,
+        provider: seat.provider,
+        model: seat.model,
+        games: 0,
+        wins: 0,
+        draws: 0,
+        losses: 0,
+        calls: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        latencyMs: 0,
+      };
+      current.games += 1;
+      current.wins += seat.result === "win" ? 1 : 0;
+      current.draws += seat.result === "draw" ? 1 : 0;
+      current.losses += seat.result === "loss" ? 1 : 0;
+      current.calls += seat.calls;
+      current.inputTokens += seat.inputTokens;
+      current.outputTokens += seat.outputTokens;
+      current.latencyMs += seat.latencyMs;
+      profiles.set(seat.profileId, current);
+    }
+  }
+  return [...profiles.values()].map(({ latencyMs, ...profile }) => ({
+    ...profile,
+    winRate: profile.games ? profile.wins / profile.games : 0,
+    averageLatencyMs: profile.calls ? Math.round(latencyMs / profile.calls) : 0,
+  })).toSorted((a, b) => b.games - a.games || b.winRate - a.winRate || a.profileId.localeCompare(b.profileId));
+}
+
 class MemoryRoomRepository implements RoomRepository {
   readonly kind = "memory" as const;
   private readonly rooms = new Map<string, RoomRecord>();
   private readonly jobs = new Map<string, AutomationJob>();
+  private readonly archives = new Map<string, MatchArchive>();
 
   async create(room: RoomRecord, job?: NewAutomationJob | null): Promise<void> {
     if (this.rooms.has(room.id)) throw new Error("房间编号冲突");
@@ -32,11 +102,12 @@ class MemoryRoomRepository implements RoomRepository {
     return room ? structuredClone(room) : null;
   }
 
-  async save(room: RoomRecord, expectedRevision: number, job?: NewAutomationJob | null): Promise<void> {
+  async save(room: RoomRecord, expectedRevision: number, job?: NewAutomationJob | null, archive?: MatchArchive | null): Promise<void> {
     const current = this.rooms.get(room.id);
     if (!current || current.revision !== expectedRevision) throw new Error("ROOM_VERSION_CONFLICT");
     this.rooms.set(room.id, structuredClone(room));
     if (job) await this.enqueue(job);
+    if (archive && !this.archives.has(archive.id)) this.archives.set(archive.id, structuredClone(archive));
   }
 
   async listPublic(limit: number): Promise<RoomRecord[]> {
@@ -45,6 +116,58 @@ class MemoryRoomRepository implements RoomRepository {
       .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, limit)
       .map((room) => structuredClone(room));
+  }
+
+  async getMatchArchive(id: string): Promise<MatchArchive | null> {
+    const archive = this.archives.get(id);
+    return archive ? structuredClone(archive) : null;
+  }
+
+  async listMatchArchives(options: {
+    limit: number;
+    publicOnly?: boolean;
+    userId?: string;
+    before?: MatchArchiveCursor;
+  }): Promise<MatchArchivePage> {
+    const matches = [...this.archives.values()]
+      .filter((archive) => (!options.publicOnly || archive.isPublic)
+        && (!options.userId || archive.hostUserId === options.userId || archive.participants.some((participant) => participant.userId === options.userId))
+        && beforeCursor(archive, options.before))
+      .toSorted((a, b) => b.endedAt.localeCompare(a.endedAt) || b.id.localeCompare(a.id));
+    const page = matches.slice(0, options.limit);
+    const last = page.at(-1);
+    return {
+      archives: page.map((archive) => structuredClone(archive)),
+      nextCursor: matches.length > page.length && last ? { endedAt: last.endedAt, id: last.id } : null,
+    };
+  }
+
+  async listModelProfiles(limit: number): Promise<ModelProfileStats[]> {
+    return modelStatsFromArchives([...this.archives.values()]).slice(0, limit);
+  }
+
+  async getModelProfile(profileId: string): Promise<ModelProfileDetail | null> {
+    const stats = modelStatsFromArchives([...this.archives.values()]).find((profile) => profile.profileId === profileId);
+    if (!stats) return null;
+    const relevant = [...this.archives.values()]
+      .filter((archive) => archive.isPublic && archive.replayVerified && archive.seats.some((seat) => seat.profileId === profileId))
+      .toSorted((a, b) => b.endedAt.localeCompare(a.endedAt) || b.id.localeCompare(a.id));
+    const roles = new Map<string, { role: MatchArchive["seats"][number]["role"]; games: number; wins: number; draws: number; losses: number }>();
+    for (const archive of relevant) {
+      for (const seat of archive.seats.filter((item) => item.profileId === profileId)) {
+        const role = roles.get(seat.role) ?? { role: seat.role, games: 0, wins: 0, draws: 0, losses: 0 };
+        role.games += 1;
+        role.wins += seat.result === "win" ? 1 : 0;
+        role.draws += seat.result === "draw" ? 1 : 0;
+        role.losses += seat.result === "loss" ? 1 : 0;
+        roles.set(seat.role, role);
+      }
+    }
+    return {
+      ...stats,
+      roles: [...roles.values()].toSorted((a, b) => b.games - a.games || a.role.localeCompare(b.role)),
+      recentMatches: relevant.slice(0, 10).map(safeMatchSummary),
+    };
   }
 
   async enqueue(job: NewAutomationJob): Promise<void> {
@@ -95,9 +218,10 @@ class MemoryRoomRepository implements RoomRepository {
     return [...this.jobs.values()].filter((job) => job.status === "pending" || job.status === "running").length;
   }
 
-  async delete(id: string): Promise<void> {
+  async delete(id: string, preserveArchive = false): Promise<void> {
     this.rooms.delete(id);
     for (const [jobId, job] of this.jobs) if (job.roomId === id) this.jobs.delete(jobId);
+    if (!preserveArchive) this.archives.delete(id);
   }
 
   async cleanupExpired(now = new Date()): Promise<number> {
@@ -114,22 +238,25 @@ class MemoryRoomRepository implements RoomRepository {
             : updatedAt < activeCutoff;
       })
       .map((room) => room.id);
-    await Promise.all(ids.map((id) => this.delete(id)));
+    await Promise.all(ids.map((id) => this.delete(id, true)));
     return ids.length;
   }
 
-  dump(): { rooms: RoomRecord[]; jobs: AutomationJob[] } {
+  dump(): { rooms: RoomRecord[]; jobs: AutomationJob[]; archives: MatchArchive[] } {
     return {
       rooms: [...this.rooms.values()].map((room) => structuredClone(room)),
       jobs: [...this.jobs.values()].map((job) => structuredClone(job)),
+      archives: [...this.archives.values()].map((archive) => structuredClone(archive)),
     };
   }
 
-  restore(snapshot: { rooms?: RoomRecord[]; jobs?: AutomationJob[] }): void {
+  restore(snapshot: { rooms?: RoomRecord[]; jobs?: AutomationJob[]; archives?: MatchArchive[] }): void {
     this.rooms.clear();
     this.jobs.clear();
+    this.archives.clear();
     for (const room of snapshot.rooms ?? []) this.rooms.set(room.id, structuredClone(room));
     for (const job of snapshot.jobs ?? []) this.jobs.set(job.id, structuredClone(job));
+    for (const archive of snapshot.archives ?? []) this.archives.set(archive.id, structuredClone(archive));
   }
 }
 
@@ -146,7 +273,7 @@ class FileRoomRepository implements RoomRepository {
   private async load(): Promise<void> {
     try {
       const raw = await readFile(this.path, "utf8");
-      this.memory.restore(JSON.parse(raw) as { rooms?: RoomRecord[]; jobs?: AutomationJob[] });
+      this.memory.restore(JSON.parse(raw) as { rooms?: RoomRecord[]; jobs?: AutomationJob[]; archives?: MatchArchive[] });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
@@ -178,14 +305,18 @@ class FileRoomRepository implements RoomRepository {
 
   create(room: RoomRecord, job?: NewAutomationJob | null): Promise<void> { return this.mutate(() => this.memory.create(room, job)); }
   get(id: string): Promise<RoomRecord | null> { return this.read(() => this.memory.get(id)); }
-  save(room: RoomRecord, expectedRevision: number, job?: NewAutomationJob | null): Promise<void> { return this.mutate(() => this.memory.save(room, expectedRevision, job)); }
+  save(room: RoomRecord, expectedRevision: number, job?: NewAutomationJob | null, archive?: MatchArchive | null): Promise<void> { return this.mutate(() => this.memory.save(room, expectedRevision, job, archive)); }
   listPublic(limit: number): Promise<RoomRecord[]> { return this.read(() => this.memory.listPublic(limit)); }
+  getMatchArchive(id: string): Promise<MatchArchive | null> { return this.read(() => this.memory.getMatchArchive(id)); }
+  listMatchArchives(options: { limit: number; publicOnly?: boolean; userId?: string; before?: MatchArchiveCursor }): Promise<MatchArchivePage> { return this.read(() => this.memory.listMatchArchives(options)); }
+  listModelProfiles(limit: number): Promise<ModelProfileStats[]> { return this.read(() => this.memory.listModelProfiles(limit)); }
+  getModelProfile(profileId: string): Promise<ModelProfileDetail | null> { return this.read(() => this.memory.getModelProfile(profileId)); }
   enqueue(job: NewAutomationJob): Promise<void> { return this.mutate(() => this.memory.enqueue(job)); }
   claimJob(workerId: string, leaseMs: number): Promise<AutomationJob | null> { return this.mutate(() => this.memory.claimJob(workerId, leaseMs)); }
   completeJob(id: string, workerId: string): Promise<void> { return this.mutate(() => this.memory.completeJob(id, workerId)); }
   failJob(id: string, workerId: string, error: string): Promise<void> { return this.mutate(() => this.memory.failJob(id, workerId, error)); }
   queueDepth(): Promise<number> { return this.read(() => this.memory.queueDepth()); }
-  delete(id: string): Promise<void> { return this.mutate(() => this.memory.delete(id)); }
+  delete(id: string, preserveArchive?: boolean): Promise<void> { return this.mutate(() => this.memory.delete(id, preserveArchive)); }
   cleanupExpired(now?: Date): Promise<number> { return this.mutate(() => this.memory.cleanupExpired(now)); }
 }
 
@@ -229,6 +360,46 @@ class PostgresRoomRepository implements RoomRepository {
       )
     `;
     await this.sql`create index if not exists llm_turn_jobs_claim_idx on llm_turn_jobs (status, available_at, created_at)`;
+    await this.sql`
+      create table if not exists match_archives (
+        id text primary key,
+        is_public boolean not null,
+        host_user_id text,
+        ended_at timestamptz not null,
+        replay_verified boolean not null,
+        payload jsonb not null
+      )
+    `;
+    await this.sql`create index if not exists match_archives_public_ended_idx on match_archives (ended_at desc, id desc) where is_public = true`;
+    await this.sql`create index if not exists match_archives_host_ended_idx on match_archives (host_user_id, ended_at desc, id desc) where host_user_id is not null`;
+    await this.sql`
+      create table if not exists match_participants (
+        match_id text not null references match_archives(id) on delete cascade,
+        user_id text not null,
+        seat_id integer not null,
+        primary key (match_id, user_id)
+      )
+    `;
+    await this.sql`create index if not exists match_participants_user_idx on match_participants (user_id, match_id)`;
+    await this.sql`
+      create table if not exists match_model_results (
+        match_id text not null references match_archives(id) on delete cascade,
+        seat_id integer not null,
+        profile_id text not null,
+        provider text not null,
+        model text not null,
+        role text not null,
+        faction text not null,
+        result text not null check (result in ('win', 'loss', 'draw')),
+        calls integer not null,
+        successful_calls integer not null,
+        input_tokens integer not null,
+        output_tokens integer not null,
+        latency_ms integer not null,
+        primary key (match_id, seat_id)
+      )
+    `;
+    await this.sql`create index if not exists match_model_results_profile_idx on match_model_results (profile_id, match_id)`;
     this.initialized = true;
   }
 
@@ -249,7 +420,7 @@ class PostgresRoomRepository implements RoomRepository {
     return rows[0]?.payload ?? null;
   }
 
-  async save(room: RoomRecord, expectedRevision: number, job?: NewAutomationJob | null): Promise<void> {
+  async save(room: RoomRecord, expectedRevision: number, job?: NewAutomationJob | null, archive?: MatchArchive | null): Promise<void> {
     await this.initialize();
     await this.sql.begin(async (sql) => {
       const rows = await sql`
@@ -261,7 +432,61 @@ class PostgresRoomRepository implements RoomRepository {
       `;
       if (rows.length !== 1) throw new Error("ROOM_VERSION_CONFLICT");
       if (job) await this.insertOrResetJob(sql, job);
+      if (archive) await this.insertArchive(sql, archive);
     });
+  }
+
+  private async insertArchive(sql: postgres.TransactionSql, archive: MatchArchive): Promise<void> {
+    const inserted = await sql`
+      insert into match_archives (id, is_public, host_user_id, ended_at, replay_verified, payload)
+      values (${archive.id}, ${archive.isPublic}, ${archive.hostUserId}, ${archive.endedAt}, ${archive.replayVerified}, ${sql.json(archive as never)})
+      on conflict (id) do nothing
+      returning id
+    `;
+    if (inserted.length === 0) return;
+    if (archive.participants.length) {
+      await sql`insert into match_participants ${sql(
+        archive.participants.map((participant) => ({ match_id: archive.id, user_id: participant.userId, seat_id: participant.seatId })),
+        "match_id",
+        "user_id",
+        "seat_id",
+      )}`;
+    }
+    const modelResults = archive.seats.flatMap((seat) => seat.controller === "llm" && seat.profileId && seat.provider && seat.model
+      ? [{
+          match_id: archive.id,
+          seat_id: seat.seatId,
+          profile_id: seat.profileId,
+          provider: seat.provider,
+          model: seat.model,
+          role: seat.role,
+          faction: seat.faction,
+          result: seat.result,
+          calls: seat.calls,
+          successful_calls: seat.successfulCalls,
+          input_tokens: seat.inputTokens,
+          output_tokens: seat.outputTokens,
+          latency_ms: seat.latencyMs,
+        }]
+      : []);
+    if (modelResults.length) {
+      await sql`insert into match_model_results ${sql(
+        modelResults,
+        "match_id",
+        "seat_id",
+        "profile_id",
+        "provider",
+        "model",
+        "role",
+        "faction",
+        "result",
+        "calls",
+        "successful_calls",
+        "input_tokens",
+        "output_tokens",
+        "latency_ms",
+      )}`;
+    }
   }
 
   private async insertOrResetJob(sql: postgres.TransactionSql, job: NewAutomationJob): Promise<void> {
@@ -336,9 +561,141 @@ class PostgresRoomRepository implements RoomRepository {
     return rows[0]?.count ?? 0;
   }
 
-  async delete(id: string): Promise<void> {
+  async getMatchArchive(id: string): Promise<MatchArchive | null> {
     await this.initialize();
-    await this.sql`delete from game_rooms where id = ${id}`;
+    const rows = await this.sql<{ payload: MatchArchive }[]>`select payload from match_archives where id = ${id} limit 1`;
+    return rows[0]?.payload ?? null;
+  }
+
+  async listMatchArchives(options: {
+    limit: number;
+    publicOnly?: boolean;
+    userId?: string;
+    before?: MatchArchiveCursor;
+  }): Promise<MatchArchivePage> {
+    await this.initialize();
+    const accessFilter = options.publicOnly
+      ? this.sql`a.is_public = true`
+      : options.userId
+        ? this.sql`(a.host_user_id = ${options.userId} or exists (
+            select 1 from match_participants p where p.match_id = a.id and p.user_id = ${options.userId}
+          ))`
+        : this.sql`true`;
+    const cursorFilter = options.before
+      ? this.sql`and (a.ended_at, a.id) < (${options.before.endedAt}::timestamptz, ${options.before.id})`
+      : this.sql``;
+    const rows = await this.sql<{ payload: MatchArchive }[]>`
+      select a.payload from match_archives a
+      where ${accessFilter} ${cursorFilter}
+      order by a.ended_at desc, a.id desc
+      limit ${options.limit + 1}
+    `;
+    const page = rows.slice(0, options.limit).map((row) => row.payload);
+    const last = page.at(-1);
+    return {
+      archives: page,
+      nextCursor: rows.length > options.limit && last ? { endedAt: last.endedAt, id: last.id } : null,
+    };
+  }
+
+  async listModelProfiles(limit: number): Promise<ModelProfileStats[]> {
+    await this.initialize();
+    const rows = await this.sql<{
+      profileId: string;
+      provider: string;
+      model: string;
+      games: number;
+      wins: number;
+      draws: number;
+      losses: number;
+      calls: number;
+      inputTokens: number;
+      outputTokens: number;
+      averageLatencyMs: number;
+    }[]>`
+      select r.profile_id as "profileId", min(r.provider) as provider, min(r.model) as model,
+        count(*)::integer as games,
+        count(*) filter (where r.result = 'win')::integer as wins,
+        count(*) filter (where r.result = 'draw')::integer as draws,
+        count(*) filter (where r.result = 'loss')::integer as losses,
+        coalesce(sum(r.calls), 0)::float8 as calls,
+        coalesce(sum(r.input_tokens), 0)::float8 as "inputTokens",
+        coalesce(sum(r.output_tokens), 0)::float8 as "outputTokens",
+        case when sum(r.calls) > 0 then round(sum(r.latency_ms)::numeric / sum(r.calls))::integer else 0 end as "averageLatencyMs"
+      from match_model_results r
+      join match_archives a on a.id = r.match_id
+      where a.is_public = true and a.replay_verified = true
+      group by r.profile_id
+      order by games desc, (count(*) filter (where r.result = 'win'))::float / greatest(count(*), 1) desc, r.profile_id
+      limit ${limit}
+    `;
+    return rows.map((row) => ({ ...row, winRate: row.games ? row.wins / row.games : 0 }));
+  }
+
+  async getModelProfile(profileId: string): Promise<ModelProfileDetail | null> {
+    await this.initialize();
+    const profileRows = await this.sql<{
+      profileId: string;
+      provider: string;
+      model: string;
+      games: number;
+      wins: number;
+      draws: number;
+      losses: number;
+      calls: number;
+      inputTokens: number;
+      outputTokens: number;
+      averageLatencyMs: number;
+    }[]>`
+      select r.profile_id as "profileId", min(r.provider) as provider, min(r.model) as model,
+        count(*)::integer as games,
+        count(*) filter (where r.result = 'win')::integer as wins,
+        count(*) filter (where r.result = 'draw')::integer as draws,
+        count(*) filter (where r.result = 'loss')::integer as losses,
+        coalesce(sum(r.calls), 0)::float8 as calls,
+        coalesce(sum(r.input_tokens), 0)::float8 as "inputTokens",
+        coalesce(sum(r.output_tokens), 0)::float8 as "outputTokens",
+        case when sum(r.calls) > 0 then round(sum(r.latency_ms)::numeric / sum(r.calls))::integer else 0 end as "averageLatencyMs"
+      from match_model_results r
+      join match_archives a on a.id = r.match_id
+      where r.profile_id = ${profileId} and a.is_public = true and a.replay_verified = true
+      group by r.profile_id
+    `;
+    const profile = profileRows[0];
+    if (!profile) return null;
+    const [roleRows, matchRows] = await Promise.all([
+      this.sql<{ role: ModelProfileDetail["roles"][number]["role"]; games: number; wins: number; draws: number; losses: number }[]>`
+        select r.role, count(*)::integer as games,
+          count(*) filter (where r.result = 'win')::integer as wins,
+          count(*) filter (where r.result = 'draw')::integer as draws,
+          count(*) filter (where r.result = 'loss')::integer as losses
+        from match_model_results r
+        join match_archives a on a.id = r.match_id
+        where r.profile_id = ${profileId} and a.is_public = true and a.replay_verified = true
+        group by r.role order by games desc, r.role
+      `,
+      this.sql<{ payload: MatchArchive }[]>`
+        select a.payload from match_archives a
+        where a.is_public = true and a.replay_verified = true and exists (
+          select 1 from match_model_results r where r.match_id = a.id and r.profile_id = ${profileId}
+        )
+        order by a.ended_at desc, a.id desc limit 10
+      `,
+    ]);
+    return {
+      ...profile,
+      winRate: profile.games ? profile.wins / profile.games : 0,
+      roles: roleRows,
+      recentMatches: matchRows.map((row) => safeMatchSummary(row.payload)),
+    };
+  }
+
+  async delete(id: string, preserveArchive = false): Promise<void> {
+    await this.initialize();
+    await this.sql.begin(async (sql) => {
+      if (!preserveArchive) await sql`delete from match_archives where id = ${id}`;
+      await sql`delete from game_rooms where id = ${id}`;
+    });
   }
 
   async cleanupExpired(now = new Date()): Promise<number> {

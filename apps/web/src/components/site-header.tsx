@@ -12,7 +12,8 @@ export function SiteHeader() {
       </Link>
       <nav className="site-nav" aria-label="主导航">
         <Link href="/rooms/new">创建牌局</Link>
-        <a href="#live"><Radio size={15} /> 公开对局</a>
+        <Link href="/#live"><Radio size={15} /> 公开对局</Link>
+        <Link href="/history">历史与战绩</Link>
         <AccountNav />
       </nav>
     </header>
