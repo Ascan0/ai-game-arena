@@ -65,6 +65,17 @@ describe("mutation request defenses", () => {
     expect(() => assertSameOriginMutation(crossSite)).toThrow("请求来源校验失败");
   });
 
+  it("allows loopback host aliases only outside production", () => {
+    vi.stubEnv("NODE_ENV", "development");
+    const localAlias = new Request("http://localhost:3100/api/auth/register", {
+      method: "POST",
+      headers: { origin: "http://127.0.0.1:3100", "x-ai-arena-action": "1" },
+    });
+    expect(() => assertSameOriginMutation(localAlias)).not.toThrow();
+    vi.stubEnv("NODE_ENV", "production");
+    expect(() => assertSameOriginMutation(localAlias)).toThrow("请求来源校验失败");
+  });
+
   it("limits repeated actions per server-side actor", () => {
     const scope = `test-${crypto.randomUUID()}`;
     assertRateLimit(scope, "actor", 2, 60_000);
@@ -72,4 +83,3 @@ describe("mutation request defenses", () => {
     expect(() => assertRateLimit(scope, "actor", 2, 60_000)).toThrow(RateLimitError);
   });
 });
-

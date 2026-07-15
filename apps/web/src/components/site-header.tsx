@@ -1,5 +1,6 @@
-import { Bot, GitFork, Radio } from "lucide-react";
+import { Bot, Radio } from "lucide-react";
 import Link from "next/link";
+import { AccountNav } from "./account-nav";
 
 export function SiteHeader() {
   return (
@@ -12,9 +13,7 @@ export function SiteHeader() {
       <nav className="site-nav" aria-label="主导航">
         <Link href="/rooms/new">创建牌局</Link>
         <a href="#live"><Radio size={15} /> 公开对局</a>
-        <a href="https://github.com" target="_blank" rel="noreferrer" aria-label="GitHub">
-          <GitFork size={17} />
-        </a>
+        <AccountNav />
       </nav>
     </header>
   );

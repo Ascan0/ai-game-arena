@@ -20,9 +20,19 @@ export function assertSameOriginMutation(request: Request): void {
   if (process.env.NODE_ENV === "test") return;
   const origin = request.headers.get("origin");
   if (!origin) throw new Error("请求来源校验失败");
-  const allowed = new Set([new URL(request.url).origin]);
+  const requestOrigin = new URL(request.url);
+  const allowed = new Set([requestOrigin.origin]);
   if (process.env.APP_ORIGIN) allowed.add(new URL(process.env.APP_ORIGIN).origin);
-  if (!allowed.has(origin)) throw new Error("请求来源校验失败");
+  if (allowed.has(origin)) return;
+  if (process.env.NODE_ENV !== "production") {
+    const supplied = new URL(origin);
+    const loopback = new Set(["localhost", "127.0.0.1", "[::1]"]);
+    if (
+      loopback.has(requestOrigin.hostname) && loopback.has(supplied.hostname) &&
+      requestOrigin.protocol === supplied.protocol && requestOrigin.port === supplied.port
+    ) return;
+  }
+  throw new Error("请求来源校验失败");
 }
 
 export function assertRateLimit(scope: string, actorId: string, limit: number, windowMs: number): void {
@@ -40,4 +50,3 @@ export function assertRateLimit(scope: string, actorId: string, limit: number, w
   if (current.count >= limit) throw new RateLimitError(Math.max(1, Math.ceil((current.resetAt - now) / 1_000)));
   current.count += 1;
 }
-

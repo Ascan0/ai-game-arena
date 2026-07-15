@@ -1,7 +1,7 @@
 import "server-only";
 import { NextResponse } from "next/server";
 import { assertRateLimit, assertSameOriginMutation } from "../security";
-import { applySessionCookie, ensureGuestSession, getOptionalSession, type AuthContext, type EnsuredSession } from "./session";
+import { applyAuthCookies, ensureGuestSession, getOptionalSession, type AuthContext, type EnsuredSession } from "./session";
 
 export async function mutationSession(
   request: Request,
@@ -21,6 +21,5 @@ export async function optionalAuth(request: Request): Promise<AuthContext | null
 }
 
 export function sessionJson(data: unknown, ensured: EnsuredSession, init?: ResponseInit): NextResponse {
-  return applySessionCookie(NextResponse.json(data, init), ensured.newToken);
+  return applyAuthCookies(NextResponse.json(data, init), ensured);
 }
-
