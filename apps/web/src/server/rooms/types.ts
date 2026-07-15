@@ -133,7 +133,7 @@ export interface CreatedRoom {
 }
 
 export interface RoomRepository {
-  readonly kind: "memory" | "postgres";
+  readonly kind: "memory" | "file" | "postgres";
   create(room: RoomRecord, job?: NewAutomationJob | null): Promise<void>;
   get(id: string): Promise<RoomRecord | null>;
   save(room: RoomRecord, expectedRevision: number, job?: NewAutomationJob | null): Promise<void>;

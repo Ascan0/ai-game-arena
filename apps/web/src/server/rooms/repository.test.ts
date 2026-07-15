@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 vi.mock("server-only", () => ({}));
 
 import { createGame } from "@ai-arena/game-core";
-import { createMemoryRoomRepository } from "./repository";
+import { createFileRoomRepository, createMemoryRoomRepository } from "./repository";
 import type { RoomRecord } from "./types";
 
 function roomRecord(): RoomRecord {
@@ -77,5 +80,23 @@ describe("durable automation repository contract", () => {
     expect(await repository.cleanupExpired(new Date("2026-01-03T00:00:00.000Z"))).toBe(1);
     expect(await repository.get(room.id)).toBeNull();
     expect(await repository.queueDepth()).toBe(0);
+  });
+
+  it("restores rooms and queued jobs from an atomic file snapshot", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "ai-arena-repository-"));
+    const path = join(directory, "state.json");
+    try {
+      const first = createFileRoomRepository(path);
+      const room = roomRecord();
+      const job = { id: "ROOMTEST:1:2", roomId: room.id, seatId: 2, expectedGameVersion: 1 };
+      await first.create(room, job);
+
+      const restored = createFileRoomRepository(path);
+      expect(await restored.get(room.id)).toMatchObject({ id: room.id, revision: 0 });
+      expect(await restored.queueDepth()).toBe(1);
+      expect(await restored.claimJob("restored-worker", 90_000)).toMatchObject({ id: job.id, seatId: 2 });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

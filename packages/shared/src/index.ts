@@ -7,7 +7,7 @@ export interface ApiErrorBody {
 export interface HealthStatus {
   ok: true;
   service: "ai-game-arena";
-  storage: "memory" | "postgres";
+  storage: "memory" | "file" | "postgres";
   timestamp: string;
 }
 

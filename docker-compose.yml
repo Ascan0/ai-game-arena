@@ -19,7 +19,6 @@ services:
       - "3000:7860"
     environment:
       DATABASE_URL: postgres://arena:arena@postgres:5432/arena
-      ARENA_DATA_DIR: /mnt/workspace/ai-game-arena
       DEFAULT_LLM_PROVIDER: ${DEFAULT_LLM_PROVIDER:-openai}
       DEFAULT_LLM_MODEL: ${DEFAULT_LLM_MODEL:-gpt-4.1-mini}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}

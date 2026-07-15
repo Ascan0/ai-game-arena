@@ -1,4 +1,6 @@
 import "server-only";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import postgres from "postgres";
 import type { AutomationJob, NewAutomationJob, RoomRecord, RoomRepository } from "./types";
 
@@ -115,6 +117,76 @@ class MemoryRoomRepository implements RoomRepository {
     await Promise.all(ids.map((id) => this.delete(id)));
     return ids.length;
   }
+
+  dump(): { rooms: RoomRecord[]; jobs: AutomationJob[] } {
+    return {
+      rooms: [...this.rooms.values()].map((room) => structuredClone(room)),
+      jobs: [...this.jobs.values()].map((job) => structuredClone(job)),
+    };
+  }
+
+  restore(snapshot: { rooms?: RoomRecord[]; jobs?: AutomationJob[] }): void {
+    this.rooms.clear();
+    this.jobs.clear();
+    for (const room of snapshot.rooms ?? []) this.rooms.set(room.id, structuredClone(room));
+    for (const job of snapshot.jobs ?? []) this.jobs.set(job.id, structuredClone(job));
+  }
+}
+
+class FileRoomRepository implements RoomRepository {
+  readonly kind = "file" as const;
+  private readonly memory = new MemoryRoomRepository();
+  private readonly ready: Promise<void>;
+  private mutations: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly path: string) {
+    this.ready = this.load();
+  }
+
+  private async load(): Promise<void> {
+    try {
+      const raw = await readFile(this.path, "utf8");
+      this.memory.restore(JSON.parse(raw) as { rooms?: RoomRecord[]; jobs?: AutomationJob[] });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
+  private async persist(): Promise<void> {
+    await mkdir(dirname(this.path), { recursive: true });
+    const temporary = `${this.path}.${process.pid}.tmp`;
+    await writeFile(temporary, JSON.stringify(this.memory.dump()), { encoding: "utf8", mode: 0o600 });
+    await rename(temporary, this.path);
+  }
+
+  private mutate<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.mutations.then(async () => {
+      await this.ready;
+      const value = await operation();
+      await this.persist();
+      return value;
+    });
+    this.mutations = result.catch(() => undefined);
+    return result;
+  }
+
+  private async read<T>(operation: () => Promise<T>): Promise<T> {
+    await this.ready;
+    await this.mutations;
+    return operation();
+  }
+
+  create(room: RoomRecord, job?: NewAutomationJob | null): Promise<void> { return this.mutate(() => this.memory.create(room, job)); }
+  get(id: string): Promise<RoomRecord | null> { return this.read(() => this.memory.get(id)); }
+  save(room: RoomRecord, expectedRevision: number, job?: NewAutomationJob | null): Promise<void> { return this.mutate(() => this.memory.save(room, expectedRevision, job)); }
+  listPublic(limit: number): Promise<RoomRecord[]> { return this.read(() => this.memory.listPublic(limit)); }
+  enqueue(job: NewAutomationJob): Promise<void> { return this.mutate(() => this.memory.enqueue(job)); }
+  claimJob(workerId: string, leaseMs: number): Promise<AutomationJob | null> { return this.mutate(() => this.memory.claimJob(workerId, leaseMs)); }
+  completeJob(id: string, workerId: string): Promise<void> { return this.mutate(() => this.memory.completeJob(id, workerId)); }
+  failJob(id: string, workerId: string, error: string): Promise<void> { return this.mutate(() => this.memory.failJob(id, workerId, error)); }
+  queueDepth(): Promise<number> { return this.read(() => this.memory.queueDepth()); }
+  delete(id: string): Promise<void> { return this.mutate(() => this.memory.delete(id)); }
+  cleanupExpired(now?: Date): Promise<number> { return this.mutate(() => this.memory.cleanupExpired(now)); }
 }
 
 class PostgresRoomRepository implements RoomRepository {
@@ -299,13 +371,19 @@ export function getRoomRepository(): RoomRepository {
   if (!globalRooms.__aiArenaRoomRepository) {
     globalRooms.__aiArenaRoomRepository = process.env.DATABASE_URL
       ? new PostgresRoomRepository(process.env.DATABASE_URL)
-      : new MemoryRoomRepository();
+      : process.env.ROOM_STORAGE_FILE
+        ? new FileRoomRepository(process.env.ROOM_STORAGE_FILE)
+        : new MemoryRoomRepository();
   }
   return globalRooms.__aiArenaRoomRepository;
 }
 
 export function createMemoryRoomRepository(): RoomRepository {
   return new MemoryRoomRepository();
+}
+
+export function createFileRoomRepository(path: string): RoomRepository {
+  return new FileRoomRepository(path);
 }
 
 export function setRoomRepositoryForTests(repository: RoomRepository | undefined): void {

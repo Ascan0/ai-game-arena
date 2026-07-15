@@ -58,7 +58,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-容器内部固定监听 `0.0.0.0:7860`，兼容 ModelScope Docker 创空间；本地 Compose 仍映射到 `http://localhost:3000`。容器未配置 `DATABASE_URL` 时会启动仅监听 `127.0.0.1` 的 PostgreSQL，并把数据写入 `ARENA_DATA_DIR`（ModelScope 默认 `/mnt/workspace/ai-game-arena`）；配置外部连接后会自动跳过内嵌数据库。
+容器内部固定监听 `0.0.0.0:7860`，兼容 ModelScope Docker 创空间；本地 Compose 仍映射到 `http://localhost:3000`。ModelScope 镜像默认使用 `/mnt/workspace/ai-game-arena/state.json` 原子持久化单实例数据；配置外部 `DATABASE_URL` 后会自动改用 PostgreSQL。
 
 ## 工作区结构
 
@@ -77,7 +77,7 @@ docs/                     产品、规则、架构、路线、视觉与上线文
 见 [.env.example](./.env.example)。支持：
 
 - `DATABASE_URL`：PostgreSQL 连接；缺省为内存仓库。
-- `ARENA_DATA_DIR`：仅容器内嵌 PostgreSQL 使用的持久化根目录。
+- `ROOM_STORAGE_FILE`：单实例原子 JSON 仓库路径；ModelScope 镜像默认指向官方持久卷。
 - `MODEL_CREDENTIALS_KEY`：生产必填，32 字节 Base64URL 主密钥，用于加密逐席位 API Key。
 - `MODEL_COMPATIBLE_ALLOWED_HOSTS`：自定义 OpenAI-compatible 地址的精确域名允许列表。
 - `DEFAULT_LLM_PROVIDER` / `DEFAULT_LLM_MODEL`
