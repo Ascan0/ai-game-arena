@@ -19,6 +19,10 @@ const createRoomSchema = z.object({
   model: z
     .object({ provider: z.string().min(1).max(40), model: z.string().min(1).max(100), temperature: z.number().min(0).max(2).optional() })
     .optional(),
+  rulePackage: z.object({
+    id: z.string().regex(/^RULE[A-F0-9]{10}$/),
+    version: z.number().int().min(1),
+  }).strict().optional(),
 }).refine((input) => input.humanCount + input.llmCount === 12, {
   message: "API 模式下人类与模型席位必须合计 12 席",
   path: ["llmCount"],

@@ -6,6 +6,7 @@ import {
   getActionRequests,
   projectGame,
   startGame,
+  CLASSIC_RULE_PACK_ID,
   type ControllerType,
   type GameAction,
   type ModelProfile,
@@ -34,6 +35,7 @@ import type {
   SeatModelCredential,
 } from "./types";
 import { publishRoomDeleted, publishRoomRevision } from "./events";
+import { resolveRulePackageForRoom } from "../rules/service";
 
 export interface CreateRoomOptions {
   name: string;
@@ -46,6 +48,7 @@ export interface CreateRoomOptions {
   model?: ModelProfile;
   maxModelTurns?: number;
   maxModelTokens?: number;
+  rulePackage?: { id: string; version: number };
 }
 
 export interface ConfigureModelSeatOptions {
@@ -71,6 +74,7 @@ function summarize(room: RoomRecord): RoomSummary {
     day: room.game.day,
     occupiedHumans: humanSeats.filter((seat) => isSeatPresent(room, seat.id)).length,
     totalHumans: humanSeats.length,
+    rulePackage: room.rulePackage ? structuredClone(room.rulePackage) : undefined,
     createdAt: room.createdAt,
   };
 }
@@ -349,6 +353,9 @@ export async function createRoom(options: CreateRoomOptions, actorUserId: string
     provider: process.env.DEFAULT_LLM_PROVIDER ?? "openai",
     model: process.env.DEFAULT_LLM_MODEL ?? "gpt-4.1-mini",
   };
+  const selectedRulePackage = options.rulePackage
+    ? await resolveRulePackageForRoom(actorUserId, options.rulePackage)
+    : null;
   const game = createGame({
     id,
     seed: options.seed,
@@ -361,6 +368,7 @@ export async function createRoom(options: CreateRoomOptions, actorUserId: string
         model: controller === "llm" ? defaultModel : undefined,
       };
     }),
+    rules: selectedRulePackage?.rules,
   });
   game.seats[0].connected = true;
   const now = new Date().toISOString();
@@ -380,6 +388,12 @@ export async function createRoom(options: CreateRoomOptions, actorUserId: string
     isPublic: options.isPublic,
     hostUserId: actorUserId,
     hostTokenHash: "",
+    rulePackage: selectedRulePackage?.reference ?? {
+      id: "builtin-classic-werewolf-12",
+      version: 1,
+      base: CLASSIC_RULE_PACK_ID,
+      name: "经典预女猎白",
+    },
     access,
     game,
     modelCredentials: [],

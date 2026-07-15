@@ -185,6 +185,19 @@ function uniqueTopTarget(votes: Array<number | null>): number | null {
   return winners.length === 1 ? winners[0] : null;
 }
 
+function topTargets(votes: Array<number | null>): number[] {
+  const counts = new Map<number, number>();
+  for (const target of votes) {
+    if (target === null) continue;
+    counts.set(target, (counts.get(target) ?? 0) + 1);
+  }
+  const max = Math.max(0, ...counts.values());
+  return [...counts]
+    .filter(([, count]) => max > 0 && count === max)
+    .map(([target]) => target)
+    .toSorted((left, right) => left - right);
+}
+
 function weightedVoteResult(
   state: GameState,
   actions: Array<Extract<GameAction, { type: "vote" }>>,
@@ -221,7 +234,7 @@ function requestForSeat(state: GameState, seatId: number): ActionRequest | null 
         allowedTargets: livingIds(state),
         canPass: true,
         channel: "wolves",
-        prompt: "选择今晚狼队的袭击目标。允许自刀；最高票并列则空刀。",
+        prompt: `选择今晚狼队的袭击目标。允许自刀；最高票并列${state.rules.wolfTieMeansNoKill ? "则空刀" : "时由规则种子裁定"}。`,
       };
     case "night_seer":
       if (seat.role !== "seer" || !seat.alive) return null;
@@ -382,7 +395,12 @@ function resolveWolfVotes(state: GameState): void {
     (action): action is Extract<GameAction, { type: "wolf_vote" }> => action.type === "wolf_vote",
   );
   state.night.wolfVotes = Object.fromEntries(actions.map((action) => [action.seatId, action.targetId]));
-  state.night.wolfTarget = uniqueTopTarget(actions.map((action) => action.targetId));
+  const votes = actions.map((action) => action.targetId);
+  const tied = topTargets(votes);
+  state.night.wolfTarget = uniqueTopTarget(votes)
+    ?? (!state.rules.wolfTieMeansNoKill && tied.length > 1
+      ? deterministicPick(tied, `${state.seed}:wolf-tie:${state.day}`)
+      : null);
   addEvent(state, {
     type: "private",
     visibility: "wolves",
@@ -599,6 +617,15 @@ function resolveDayVote(state: GameState, isPk: boolean): void {
     state.speechIndex = 0;
     setPhase(state, "day_pk_speech");
     addEvent(state, { type: "system", visibility: "public", message: "放逐投票平票，进入 PK 发言。" });
+  } else if (isPk && tied.length > 1 && !state.rules.exileTieMeansNoExile) {
+    const selected = deterministicPick(tied, `${state.seed}:exile-tie:${state.day}`);
+    if (selected === null) {
+      addEvent(state, { type: "vote", visibility: "public", message: "复投没有有效票，本日无人出局。" });
+      startNextNight(state);
+    } else {
+      addEvent(state, { type: "system", visibility: "public", message: "复投平票，按规则种子执行确定性裁定。" });
+      resolveExile(state, selected);
+    }
   } else {
     addEvent(state, { type: "vote", visibility: "public", message: "复投仍未产生唯一最高票，本日无人出局。" });
     startNextNight(state);

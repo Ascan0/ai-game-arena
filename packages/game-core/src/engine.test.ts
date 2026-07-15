@@ -80,4 +80,30 @@ describe("classic 12-seat engine", () => {
     expect(pending.length).toBeGreaterThan(0);
     expect(pending.every((request) => state.seats[request.seatId - 1].controller === "human")).toBe(true);
   });
+
+  it("applies configurable deterministic tie breakers instead of treating rule flags as display-only", () => {
+    const base = createGame({
+      seed: "custom-tie-rules",
+      seats: seats(),
+      rules: { wolfTieMeansNoKill: false, exileTieMeansNoExile: false },
+    });
+    let night = startGame(base);
+    const wolves = night.seats.filter((seat) => seat.role === "wolf");
+    for (const [index, wolf] of wolves.entries()) {
+      night = applyAction(night, { type: "wolf_vote", seatId: wolf.id, targetId: index < 2 ? 1 : 2 });
+    }
+    expect([1, 2]).toContain(night.night.wolfTarget);
+    expect(night.events.some((event) => event.visibility === "wolves" && event.targetSeatId === night.night.wolfTarget)).toBe(true);
+
+    let day = structuredClone(base);
+    day.status = "playing";
+    day.phase = "day_pk_vote";
+    day.dayPkCandidates = [1, 2];
+    day.pendingActions = {};
+    for (const [index, seatId] of [3, 4, 5, 6, 7, 8, 9, 10, 11, 12].entries()) {
+      day = applyAction(day, { type: "vote", seatId, targetId: index < 5 ? 1 : 2 });
+    }
+    expect(day.events.some((event) => event.message.includes("按规则种子执行确定性裁定"))).toBe(true);
+    expect(day.events.some((event) => event.message.includes("成为放逐最高票"))).toBe(true);
+  });
 });

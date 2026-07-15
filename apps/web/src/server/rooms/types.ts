@@ -9,6 +9,7 @@ import type {
   Role,
   Winner,
 } from "@ai-arena/game-core";
+import type { RulePackageReference } from "../rules/types";
 
 export interface SeatAccess {
   seatId: number;
@@ -110,6 +111,7 @@ export interface RoomRecord {
   isPublic: boolean;
   hostUserId?: string | null;
   hostTokenHash: string;
+  rulePackage?: RulePackageReference;
   access: SeatAccess[];
   game: GameState;
   modelCredentials: SeatModelCredential[];
@@ -170,6 +172,7 @@ export interface MatchArchive {
   replayVerified: boolean;
   actionCount: number;
   rules: GameRules;
+  rulePackage?: RulePackageReference;
   seats: MatchSeatResult[];
   publicEvents: GameEvent[];
 }
@@ -237,6 +240,7 @@ export interface RoomSummary {
   day: number;
   occupiedHumans: number;
   totalHumans: number;
+  rulePackage?: RulePackageReference;
   createdAt: string;
 }
 

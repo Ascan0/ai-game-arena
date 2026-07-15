@@ -49,6 +49,7 @@ export function buildMatchArchive(room: RoomRecord): MatchArchive | null {
     replayVerified: replayMatches(room),
     actionCount: room.actionHistory.length,
     rules: structuredClone(room.game.rules),
+    rulePackage: room.rulePackage ? structuredClone(room.rulePackage) : undefined,
     seats: room.game.seats.map((seat) => {
       const runs = room.modelRuns.filter((run) => run.seatId === seat.id);
       const provider = seat.controller === "llm" ? seat.model?.provider : undefined;
