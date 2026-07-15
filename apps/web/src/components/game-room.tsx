@@ -22,11 +22,12 @@ import {
   Skull,
   Sparkles,
   Sun,
+  Trash2,
   User,
   Users,
 } from "lucide-react";
 import Link from "next/link";
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 
 interface RoomSummary {
   id: string;
@@ -47,7 +48,8 @@ interface RoomResponse {
     pending: boolean;
     blocked: { seatId: number; message: string; createdAt: string } | null;
   };
-  modelRuns: Array<{ seatId: number; provider: string; model: string; status: "success" | "error"; error?: string }>;
+  modelRuns: Array<{ seatId: number; provider: string; model: string; latencyMs: number; inputTokens?: number; outputTokens?: number; status: "success" | "error"; error?: string; createdAt: string }>;
+  modelBudget: { maxTurns: number; maxTokens: number; turnsStarted: number; inputTokens: number; outputTokens: number } | null;
 }
 
 interface ModelConfiguration {
@@ -108,8 +110,6 @@ export function GameRoom({ roomId }: { roomId: string }) {
   const [inviteToken, setInviteToken] = useState("");
   const [hydrated, setHydrated] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [autoAdvancing, setAutoAdvancing] = useState(false);
-  const autoAdvanceRef = useRef(false);
   const [error, setError] = useState("");
   const [speech, setSpeech] = useState("");
   const [selectedTarget, setSelectedTarget] = useState<number | null>(null);
@@ -148,36 +148,6 @@ export function GameRoom({ roomId }: { roomId: string }) {
       window.clearInterval(timer);
     };
   }, [refresh]);
-
-  useEffect(() => {
-    const automationBlockedAt = data?.automation.blocked?.createdAt;
-    if (!data?.isHost || data.view.status !== "playing" || !data.automation.pending || automationBlockedAt || autoAdvanceRef.current) return;
-    const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
-      autoAdvanceRef.current = true;
-      setAutoAdvancing(true);
-      try {
-        const response = await fetch(`/api/rooms/${roomId}/advance`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-host-token": hostToken },
-          body: JSON.stringify({ force: false }),
-          signal: controller.signal,
-        });
-        const body = await response.json();
-        if (!response.ok) throw new Error(body.error ?? "模型推进失败");
-        await refresh();
-      } catch (cause) {
-        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "模型推进失败");
-      } finally {
-        autoAdvanceRef.current = false;
-        if (!controller.signal.aborted) setAutoAdvancing(false);
-      }
-    }, 250);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [data?.isHost, data?.view.status, data?.view.version, data?.automation.pending, data?.automation.blocked?.createdAt, hostToken, refresh, roomId]);
 
   const ownSeat = useMemo(
     () => data?.view.seats.find((seat) => seat.id === data.viewerSeatId) ?? null,
@@ -264,6 +234,60 @@ export function GameRoom({ roomId }: { roomId: string }) {
     }
   }
 
+  async function clearModelConfiguration(seatId: number) {
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch(`/api/rooms/${roomId}/models/${seatId}`, {
+        method: "DELETE",
+        headers: { "x-host-token": hostToken },
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error ?? `清除 ${seatId} 号模型失败`);
+      await refresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "清除模型配置失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeRoom() {
+    if (!window.confirm("确定删除这个房间吗？加密保存的所有模型 API Key 和对局数据都会永久删除。")) return;
+    setBusy(true);
+    try {
+      const response = await fetch(`/api/rooms/${roomId}`, { method: "DELETE", headers: { "x-host-token": hostToken } });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error ?? "删除房间失败");
+      localStorage.removeItem(`arena:${roomId}:host`);
+      localStorage.removeItem(`arena:${roomId}:seat`);
+      localStorage.removeItem(`arena:${roomId}:invites`);
+      window.location.assign("/");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "删除房间失败");
+      setBusy(false);
+    }
+  }
+
+  async function updateBudget(maxTurns: number, maxTokens: number) {
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch(`/api/rooms/${roomId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", "x-host-token": hostToken },
+        body: JSON.stringify({ maxTurns, maxTokens }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error ?? "更新预算失败");
+      await refresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "更新预算失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function actionWithTarget(request: ActionRequest, targetId: number | null): GameAction | null {
     switch (request.type) {
       case "wolf_vote": return { type: request.type, seatId: request.seatId, targetId };
@@ -323,6 +347,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
             {data.isHost && <button className="primary-action" disabled={busy || data.room.occupiedHumans < data.room.totalHumans || !modelsReady} onClick={() => post("start")}>
               {busy ? <LoaderCircle className="spin" size={17} /> : <Play size={17} fill="currentColor" />} 开始发牌
             </button>}
+            {data.isHost && <button className="danger-text" disabled={busy} onClick={() => void removeRoom()}><Trash2 size={15} /> 删除房间与密钥</button>}
             {!data.isHost && <div className="waiting-note"><LoaderCircle className="spin" size={16} /> 等待房主开始牌局</div>}
             {error && <p className="inline-error">{error}</p>}
           </section>
@@ -345,6 +370,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
             seats={data.view.seats}
             busy={busy}
             onSave={saveModelConfiguration}
+            onClear={clearModelConfiguration}
           />}
         </div>
       </main>
@@ -357,7 +383,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
         <Link href="/"><ArrowLeft size={17} /></Link>
         <div className="game-title"><strong>{data.room.name}</strong><span>ROOM {roomId}</span></div>
         <div className="phase-chip">{data.view.phase.startsWith("night") ? <Moon size={15} /> : <Sun size={15} />} 第 {data.view.day} {data.view.phase.startsWith("night") ? "夜" : "天"} · {PHASE_LABELS[data.view.phase]}</div>
-        <div className="topbar-right"><span><Activity size={14} /> {autoAdvancing ? "模型思考中" : `V${data.view.version}`}</span><span className="connection-pill"><i /> LIVE</span></div>
+        <div className="topbar-right"><span><Activity size={14} /> {data.automation.pending && !data.automation.blocked ? "模型思考中" : `V${data.view.version}`}</span><span className="connection-pill"><i /> LIVE</span></div>
       </header>
 
       <div className="game-layout">
@@ -404,6 +430,12 @@ export function GameRoom({ roomId }: { roomId: string }) {
 
         <aside className="chronicle-panel">
           <div className="panel-heading"><div><span className="panel-kicker">CHRONICLE</span><strong>可见纪事</strong></div><button onClick={() => void refresh()} aria-label="刷新"><RefreshCw size={15} /></button></div>
+          {data.isHost && data.modelBudget && <ModelOperations
+            budget={data.modelBudget}
+            runs={data.modelRuns}
+            busy={busy}
+            onUpdateBudget={updateBudget}
+          />}
           <div className="event-stream">
             {data.view.events.toReversed().slice(0, 32).map((event) => (
               <div className={`event-line event-${event.type}`} key={event.id}>
@@ -439,11 +471,53 @@ export function GameRoom({ roomId }: { roomId: string }) {
   );
 }
 
+function ModelOperations({
+  budget,
+  runs,
+  busy,
+  onUpdateBudget,
+}: {
+  budget: NonNullable<RoomResponse["modelBudget"]>;
+  runs: RoomResponse["modelRuns"];
+  busy: boolean;
+  onUpdateBudget: (maxTurns: number, maxTokens: number) => Promise<void>;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [maxTurns, setMaxTurns] = useState(budget.maxTurns);
+  const [maxTokens, setMaxTokens] = useState(budget.maxTokens);
+  const tokens = budget.inputTokens + budget.outputTokens;
+  const percent = Math.min(100, Math.max(budget.turnsStarted / budget.maxTurns, tokens / budget.maxTokens) * 100);
+  const recent = runs.slice(-5).toReversed();
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await onUpdateBudget(maxTurns, maxTokens);
+    setEditing(false);
+  }
+
+  return <section className={`model-operations ${percent >= 80 ? "warning" : ""}`}>
+    <div className="operations-heading"><strong>模型运行</strong><button type="button" onClick={() => setEditing((value) => !value)}>预算</button></div>
+    <div className="budget-track"><i style={{ width: `${percent}%` }} /></div>
+    <div className="budget-values"><span>{budget.turnsStarted}/{budget.maxTurns} 回合</span><span>{tokens.toLocaleString()}/{budget.maxTokens.toLocaleString()} Token</span></div>
+    {editing && <form className="budget-form" onSubmit={submit}>
+      <label>回合<input type="number" min="10" max="2000" value={maxTurns} onChange={(event) => setMaxTurns(Number(event.target.value))} /></label>
+      <label>Token<input type="number" min="10000" max="50000000" step="10000" value={maxTokens} onChange={(event) => setMaxTokens(Number(event.target.value))} /></label>
+      <button disabled={busy}>保存</button>
+    </form>}
+    <div className="run-list">
+      {recent.length === 0 ? <small>尚无模型调用</small> : recent.map((run) => <div key={`${run.seatId}-${run.createdAt}`}>
+        <i className={run.status} /><span>{String(run.seatId).padStart(2, "0")} · {run.model}</span><small>{run.status === "success" ? `${run.latencyMs}ms · ${(run.inputTokens ?? 0) + (run.outputTokens ?? 0)}t` : run.error}</small>
+      </div>)}
+    </div>
+  </section>;
+}
+
 function ModelSetupPanel({
   configurations,
   seats,
   busy,
   onSave,
+  onClear,
 }: {
   configurations: ModelConfiguration[];
   seats: GameView["seats"];
@@ -456,6 +530,7 @@ function ModelSetupPanel({
     temperature: number;
     strategy?: string;
   }) => Promise<void>;
+  onClear: (seatId: number) => Promise<void>;
 }) {
   const [activeSeatId, setActiveSeatId] = useState(() => configurations.find((item) => !item.configured)?.seatId ?? configurations[0]?.seatId ?? 1);
   const active = configurations.find((item) => item.seatId === activeSeatId) ?? configurations[0];
@@ -530,6 +605,7 @@ function ModelSetupPanel({
         <label className="strategy-field"><span>策略偏好（可选）</span><textarea value={strategy} onChange={(event) => setStrategy(event.target.value)} placeholder="例如：发言简洁、重视票型；不得覆盖规则和信息边界。" maxLength={600} /></label>
         <label className="copy-model-config"><input type="checkbox" checked={copyToUnconfigured} onChange={(event) => setCopyToUnconfigured(event.target.checked)} /><span>将这套配置复制到全部未配置模型席位</span></label>
         <button className="save-model-config" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <KeyRound size={16} />} 加密保存</button>
+        {active.configured && <button type="button" className="danger-text" disabled={busy} onClick={() => void onClear(activeSeatId)}><Trash2 size={14} /> 清除此席位的 API 配置</button>}
       </form>
       <p className="model-privacy-note"><AlertTriangle size={14} /> 开局后，参与者的公开发言会作为游戏观察发送给相应模型提供商；请勿在发言中提交密码、密钥或个人敏感信息。</p>
     </section>

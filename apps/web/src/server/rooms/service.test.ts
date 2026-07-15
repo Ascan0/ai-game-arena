@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 
-import { configureModelSeat, createRoom, getRoomView } from "./service";
+import { clearModelSeat, configureModelSeat, createRoom, getRoomView } from "./service";
 
 describe("room model credential boundary", () => {
   beforeEach(() => {
@@ -33,5 +33,9 @@ describe("room model credential boundary", () => {
     expect(serialized).not.toContain(apiKey);
     expect(serialized).not.toContain("ciphertext");
     expect(serialized).not.toContain("authTag");
+
+    await clearModelSeat(created.roomId, created.hostToken, 2);
+    const cleared = await getRoomView(created.roomId, created.seatToken, created.hostToken);
+    expect(cleared.modelConfigurations.find((item) => item.seatId === 2)?.configured).toBe(false);
   });
 });

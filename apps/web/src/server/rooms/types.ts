@@ -11,9 +11,34 @@ export interface ModelRunLog {
   provider: string;
   model: string;
   latencyMs: number;
+  inputTokens?: number;
+  outputTokens?: number;
   status: "success" | "error";
   createdAt: string;
   error?: string;
+}
+
+export interface AutomationJob {
+  id: string;
+  roomId: string;
+  seatId: number;
+  expectedGameVersion: number;
+  status: "pending" | "running" | "failed";
+  attempts: number;
+  availableAt: string;
+  leaseOwner?: string;
+  leaseUntil?: string;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NewAutomationJob {
+  id: string;
+  roomId: string;
+  seatId: number;
+  expectedGameVersion: number;
+  availableAt?: string;
 }
 
 export interface EncryptedSecret {
@@ -51,6 +76,14 @@ export interface AutomationBlock {
   createdAt: string;
 }
 
+export interface ModelBudget {
+  maxTurns: number;
+  maxTokens: number;
+  turnsStarted: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
 export interface RoomRecord {
   id: string;
   revision: number;
@@ -61,6 +94,7 @@ export interface RoomRecord {
   game: GameState;
   modelCredentials: SeatModelCredential[];
   modelRuns: ModelRunLog[];
+  modelBudget: ModelBudget;
   automationBlock: AutomationBlock | null;
   createdAt: string;
   updatedAt: string;
@@ -87,6 +121,7 @@ export interface RoomViewResponse {
     blocked: AutomationBlock | null;
   };
   modelRuns: ModelRunLog[];
+  modelBudget: ModelBudget | null;
 }
 
 export interface CreatedRoom {
@@ -99,8 +134,15 @@ export interface CreatedRoom {
 
 export interface RoomRepository {
   readonly kind: "memory" | "postgres";
-  create(room: RoomRecord): Promise<void>;
+  create(room: RoomRecord, job?: NewAutomationJob | null): Promise<void>;
   get(id: string): Promise<RoomRecord | null>;
-  save(room: RoomRecord, expectedRevision: number): Promise<void>;
+  save(room: RoomRecord, expectedRevision: number, job?: NewAutomationJob | null): Promise<void>;
   listPublic(limit: number): Promise<RoomRecord[]>;
+  enqueue(job: NewAutomationJob): Promise<void>;
+  claimJob(workerId: string, leaseMs: number): Promise<AutomationJob | null>;
+  completeJob(id: string, workerId: string): Promise<void>;
+  failJob(id: string, workerId: string, error: string): Promise<void>;
+  queueDepth(): Promise<number>;
+  delete(id: string): Promise<void>;
+  cleanupExpired(now?: Date): Promise<number>;
 }

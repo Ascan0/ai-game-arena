@@ -4,10 +4,12 @@ import { NextResponse } from "next/server";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
+  const repository = getRoomRepository();
   return NextResponse.json({
     ok: true,
     service: "ai-game-arena",
-    storage: getRoomRepository().kind,
+    storage: repository.kind,
+    queuedModelTurns: await repository.queueDepth(),
     timestamp: new Date().toISOString(),
   });
 }

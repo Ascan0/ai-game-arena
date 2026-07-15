@@ -1,5 +1,5 @@
 import { apiError } from "@/server/http";
-import { configureModelSeat } from "@/server/rooms/service";
+import { clearModelSeat, configureModelSeat } from "@/server/rooms/service";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
@@ -23,6 +23,18 @@ export async function PUT(request: Request, context: { params: Promise<{ roomId:
       seatId,
       input,
     );
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    return apiError(error);
+  }
+}
+
+
+export async function DELETE(request: Request, context: { params: Promise<{ roomId: string; seatId: string }> }) {
+  try {
+    const { roomId, seatId: rawSeatId } = await context.params;
+    const seatId = z.coerce.number().int().min(1).max(12).parse(rawSeatId);
+    await clearModelSeat(roomId.toUpperCase(), request.headers.get("x-host-token") ?? "", seatId);
     return NextResponse.json({ ok: true });
   } catch (error) {
     return apiError(error);

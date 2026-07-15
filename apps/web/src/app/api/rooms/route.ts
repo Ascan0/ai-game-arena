@@ -13,6 +13,8 @@ const createRoomSchema = z.object({
   isPublic: z.boolean().default(true),
   autoStart: z.boolean().default(false),
   seed: z.string().max(100).optional(),
+  maxModelTurns: z.number().int().min(10).max(2_000).default(300),
+  maxModelTokens: z.number().int().min(10_000).max(50_000_000).default(2_000_000),
   model: z
     .object({ provider: z.string().min(1).max(40), model: z.string().min(1).max(100), temperature: z.number().min(0).max(2).optional() })
     .optional(),

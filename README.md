@@ -24,11 +24,13 @@ license: apache-2.0
 - 为每个模型席位分别接入 OpenAI、Anthropic、Gemini、DeepSeek、通义千问、Moonshot、智谱或经允许的 OpenAI 兼容接口；
 - API Key 经 AES-256-GCM 加密后仅保存在服务端，永不回传、永不进入提示词；
 - 模型调用失败时暂停对应席位并由房主重试或重新配置，绝不静默替换成预设 Bot；
+- 模型回合由服务端持久化任务队列推进，房主关闭页面后牌局仍会继续，进程重启后按租约恢复；
+- 按房间限制模型回合数与累计 Token，达到 80% 告警、达到 100% 暂停，房主可查看近期调用与调整预算；
 - 完整执行夜间技能、警长竞选、发言、放逐、PK、遗言、猎人开枪、警徽移交、白痴翻牌和胜负判断；
 - 按席位隔离狼人队友、预言家查验、女巫药物等私密信息；
 - 模型可读取其合法可见的其他玩家发言与事件，并以阵营最终胜利为目标动态决策；
 - 记录公开事件和模型调用状态，支持复现实验种子；
-- 使用内存快速试玩，或通过 PostgreSQL 持久化房间。
+- 使用内存快速试玩，或通过 PostgreSQL 持久化房间、后台任务和加密凭据；支持显式删除与自动过期清理。
 
 ## 快速开始
 
@@ -56,7 +58,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-容器内部固定监听 `0.0.0.0:7860`，兼容 ModelScope Docker 创空间；本地 Compose 仍映射到 `http://localhost:3000`。
+容器内部固定监听 `0.0.0.0:7860`，兼容 ModelScope Docker 创空间；本地 Compose 仍映射到 `http://localhost:3000`。容器未配置 `DATABASE_URL` 时会启动仅监听 `127.0.0.1` 的 PostgreSQL，并把数据写入 `ARENA_DATA_DIR`（ModelScope 默认 `/mnt/workspace/ai-game-arena`）；配置外部连接后会自动跳过内嵌数据库。
 
 ## 工作区结构
 
@@ -75,6 +77,7 @@ docs/                     产品、规则、架构、路线、视觉与上线文
 见 [.env.example](./.env.example)。支持：
 
 - `DATABASE_URL`：PostgreSQL 连接；缺省为内存仓库。
+- `ARENA_DATA_DIR`：仅容器内嵌 PostgreSQL 使用的持久化根目录。
 - `MODEL_CREDENTIALS_KEY`：生产必填，32 字节 Base64URL 主密钥，用于加密逐席位 API Key。
 - `MODEL_COMPATIBLE_ALLOWED_HOSTS`：自定义 OpenAI-compatible 地址的精确域名允许列表。
 - `DEFAULT_LLM_PROVIDER` / `DEFAULT_LLM_MODEL`
@@ -85,7 +88,7 @@ docs/                     产品、规则、架构、路线、视觉与上线文
 pnpm check
 ```
 
-依次运行全工作区 lint、TypeScript、Vitest 与 Next.js 生产构建。测试覆盖经典牌堆、私密视图、规则完整完局、提示词边界、动作约束、席位防伪造、API Key 加密绑定以及适配器不把密钥写入请求正文或错误信息。
+依次运行全工作区 lint、TypeScript、Vitest 与 Next.js 生产构建。测试覆盖经典牌堆、私密视图、规则完整完局、提示词边界、动作约束、席位防伪造、API Key 加密绑定、持久化任务原子提交、租约恢复、迟到响应拒绝、预算暂停/恢复，以及适配器不把密钥写入请求正文或错误信息。
 
 完整产品与工程资料从 [docs/11-完整开发计划与项目结构.md](./docs/11-完整开发计划与项目结构.md) 开始阅读。
 

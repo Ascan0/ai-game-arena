@@ -18,11 +18,14 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN pnpm build
 
 FROM base AS runner
+RUN apk add --no-cache postgresql postgresql-client su-exec
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV PORT=7860
 ENV HOSTNAME=0.0.0.0
 COPY --from=builder /app /app
+COPY scripts/docker-start.sh /usr/local/bin/ai-arena-start
+RUN chmod 0755 /usr/local/bin/ai-arena-start
 WORKDIR /app/apps/web
 EXPOSE 7860
-CMD ["node", "node_modules/next/dist/bin/next", "start", "-H", "0.0.0.0", "-p", "7860"]
+CMD ["ai-arena-start"]

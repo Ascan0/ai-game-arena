@@ -35,6 +35,8 @@ export function NewRoomForm() {
           isPublic: form.get("isPublic") === "on",
           autoStart: false,
           seed: form.get("seed") || undefined,
+          maxModelTurns: Number(form.get("maxModelTurns")),
+          maxModelTokens: Number(form.get("maxModelTokens")),
           model: llmCount > 0 ? { provider, model } : undefined,
         }),
       });
@@ -96,6 +98,13 @@ export function NewRoomForm() {
           <label><span>模型名称</span><input value={model} onChange={(event) => setModel(event.target.value)} maxLength={100} /></label>
           <p><LockKeyhole size={14} /> 这是席位模板。创建后可为每个模型席位分别填写提供商、模型与 API Key；未配置不能开局。</p>
         </div>}
+
+        <div className="form-divider" />
+        <div className="form-section-title"><span>03</span><div><strong>调用预算</strong><small>达到上限后暂停，不再产生新的模型请求</small></div></div>
+        <div className="field-pair compact-fields">
+          <label><span>模型回合上限</span><input type="number" name="maxModelTurns" defaultValue="300" min="10" max="2000" required /></label>
+          <label><span>累计 Token 上限</span><input type="number" name="maxModelTokens" defaultValue="2000000" min="10000" max="50000000" step="10000" required /></label>
+        </div>
 
         <div className="form-divider" />
         <div className="field-pair compact-fields">

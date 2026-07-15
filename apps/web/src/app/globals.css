@@ -222,6 +222,23 @@ button:disabled { cursor: not-allowed; opacity: .48; }
 .game-layout { min-height: calc(100vh - 180px); display: grid; grid-template-columns: 235px minmax(620px, 1fr) 290px; position: relative; z-index: 2; }
 .identity-panel, .chronicle-panel { border-right: 1px solid #3b4855; padding: 28px 24px; background: rgba(22,30,39,.74); }
 .chronicle-panel { border-right: 0; border-left: 1px solid #3b4855; padding: 25px 20px; }
+.model-operations { margin: 14px 0 17px; padding: 12px; border: 1px solid #3b4855; background: rgba(9,14,20,.45); }
+.operations-heading, .budget-values { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.operations-heading strong { font-size: 11px; letter-spacing: .08em; }
+.operations-heading button, .budget-form button { border: 1px solid #526170; color: #aeb9c2; background: transparent; font-size: 9px; padding: 4px 7px; }
+.budget-track { height: 4px; margin: 10px 0 6px; background: #303c47; overflow: hidden; }
+.budget-track i { display: block; height: 100%; background: #7ecab1; }
+.model-operations.warning .budget-track i { background: #e2a05d; }
+.budget-values { color: #84929e; font-size: 8px; }
+.budget-form { display: grid; grid-template-columns: 1fr 1.35fr auto; gap: 5px; margin-top: 9px; }
+.budget-form label { color: #84929e; font-size: 8px; }
+.budget-form input { width: 100%; border: 1px solid #3b4855; background: #151e27; color: #d8e0e5; padding: 5px; font-size: 9px; }
+.run-list { display: grid; gap: 6px; margin-top: 11px; }
+.run-list > div { display: grid; grid-template-columns: 6px 1fr; gap: 1px 6px; min-width: 0; }
+.run-list i { width: 5px; height: 5px; margin-top: 4px; border-radius: 50%; background: #d07867; }
+.run-list i.success { background: #7ecab1; }
+.run-list span { overflow: hidden; color: #b7c1c8; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.run-list small { grid-column: 2; overflow: hidden; color: #71808c; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
 .panel-kicker { color: #758592; font-size: 8px; letter-spacing: .19em; font-weight: 700; }
 .role-seal { width: 58px; height: 58px; margin: 32px 0 19px; display: grid; place-items: center; border: 1px solid #627180; color: var(--blue); transform: rotate(45deg); }
 .role-seal svg { transform: rotate(-45deg); }
