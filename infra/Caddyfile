@@ -1,0 +1,23 @@
+{$PUBLIC_DOMAIN} {
+  encode zstd gzip
+
+  request_body {
+    max_size 2MB
+  }
+
+  header {
+    Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    X-Content-Type-Options "nosniff"
+    X-Frame-Options "DENY"
+    Referrer-Policy "same-origin"
+    Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    -Server
+  }
+
+  reverse_proxy web:7860 {
+    flush_interval -1
+    health_uri /api/health
+    health_interval 30s
+    health_timeout 5s
+  }
+}

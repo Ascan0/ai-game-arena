@@ -31,6 +31,7 @@ export async function DELETE(request: Request, context: { params: Promise<{ room
 const budgetSchema = z.object({
   maxTurns: z.number().int().min(10).max(2_000),
   maxTokens: z.number().int().min(10_000).max(50_000_000),
+  maxOutputTokensPerTurn: z.number().int().min(64).max(8_192).default(900),
 });
 
 export async function PATCH(request: Request, context: { params: Promise<{ roomId: string }> }) {
@@ -38,7 +39,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ roomI
     const session = await mutationSession(request, { scope: "room:host", limit: 60, windowMs: 60_000 });
     const { roomId } = await context.params;
     const input = budgetSchema.parse(await request.json());
-    await updateModelBudget(parseRoomId(roomId), session.auth.userId, input.maxTurns, input.maxTokens);
+    await updateModelBudget(parseRoomId(roomId), session.auth.userId, input.maxTurns, input.maxTokens, input.maxOutputTokensPerTurn);
     return NextResponse.json({ ok: true });
   } catch (error) {
     return apiError(error);

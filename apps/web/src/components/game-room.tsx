@@ -51,12 +51,15 @@ interface RoomResponse {
   inviteAvailableSeatIds: number[];
   modelReadySeatIds: number[];
   modelConfigurations: ModelConfiguration[];
+  platformModel: PlatformModelConfiguration | null;
   automation: {
     pending: boolean;
     blocked: { seatId: number; message: string; createdAt: string } | null;
+    deadlineAt: string | null;
+    waitingForSeatIds: number[];
   };
   modelRuns: Array<{ seatId: number; provider: string; model: string; latencyMs: number; inputTokens?: number; outputTokens?: number; status: "success" | "error"; error?: string; createdAt: string }>;
-  modelBudget: { maxTurns: number; maxTokens: number; turnsStarted: number; inputTokens: number; outputTokens: number } | null;
+  modelBudget: { maxTurns: number; maxTokens: number; maxOutputTokensPerTurn?: number; turnsStarted: number; inputTokens: number; outputTokens: number; reservedTokens?: number; unreportedTokens?: number } | null;
 }
 
 type ConnectionState = "connecting" | "live" | "reconnecting" | "fallback";
@@ -70,6 +73,7 @@ const CONNECTION_LABELS: Record<ConnectionState, string> = {
 
 interface ModelConfiguration {
   seatId: number;
+  source: "user" | "platform";
   provider: string;
   model: string;
   temperature: number;
@@ -77,6 +81,20 @@ interface ModelConfiguration {
   strategy?: string;
   configured: boolean;
   updatedAt?: string;
+}
+
+interface PlatformModelConfiguration {
+  available: boolean;
+  label: string;
+  provider?: string;
+  model?: string;
+  baseUrl?: string;
+  maxTurnsPerRoom: number;
+  maxTokensPerRoom: number;
+  maxTurnsPerUserDay: number;
+  maxTokensPerUserDay: number;
+  billingNotice: string;
+  billingMode: "sponsored";
 }
 
 const ROLE_LABELS: Record<Role, string> = {
@@ -104,6 +122,7 @@ const PHASE_LABELS: Record<GameView["phase"], string> = {
   day_pk_vote: "PK 投票",
   hunter_shot: "猎人开枪",
   badge_transfer: "警徽移交",
+  generic_turn: "策略行动",
   ended: "牌局结束",
 };
 
@@ -140,9 +159,15 @@ export function GameRoom({ roomId }: { roomId: string }) {
     let cancelled = false;
     const syncInviteFromLocation = () => {
       const fragmentInvite = new URLSearchParams(window.location.hash.slice(1)).get("invite");
-      const nextInvite = fragmentInvite ?? new URLSearchParams(window.location.search).get("invite") ?? "";
+      const nextInvite = fragmentInvite ?? "";
       setInviteToken(nextInvite);
       if (nextInvite) setError("");
+      if (new URLSearchParams(window.location.search).has("invite")) {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("invite");
+        window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+        if (!fragmentInvite) setError("旧版查询串邀请链接已停用，请让房主重新生成安全邀请链接。");
+      }
     };
     syncInviteFromLocation();
     window.addEventListener("hashchange", syncInviteFromLocation);
@@ -326,8 +351,9 @@ export function GameRoom({ roomId }: { roomId: string }) {
   }
 
   async function saveModelConfiguration(seatIds: number[], input: {
-    provider: string;
-    model: string;
+    source: "user" | "platform";
+    provider?: string;
+    model?: string;
     apiKey?: string;
     baseUrl?: string;
     temperature: number;
@@ -386,44 +412,20 @@ export function GameRoom({ roomId }: { roomId: string }) {
     }
   }
 
-  async function updateBudget(maxTurns: number, maxTokens: number) {
+  async function updateBudget(maxTurns: number, maxTokens: number, maxOutputTokensPerTurn: number) {
     setBusy(true);
     setError("");
     try {
       const response = await fetch(`/api/rooms/${roomId}`, {
         method: "PATCH",
         headers: mutationHeaders(),
-        body: JSON.stringify({ maxTurns, maxTokens }),
+        body: JSON.stringify({ maxTurns, maxTokens, maxOutputTokensPerTurn }),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error ?? "更新预算失败");
       await refresh();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "更新预算失败");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function downloadReplay() {
-    setBusy(true);
-    setError("");
-    try {
-      const response = await fetch(`/api/rooms/${roomId}/replay`, {
-        cache: "no-store",
-      });
-      if (!response.ok) {
-        const body = await response.json();
-        throw new Error(body.error ?? "导出复盘失败");
-      }
-      const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `ai-arena-${roomId}-replay.json`;
-      link.click();
-      URL.revokeObjectURL(url);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "导出复盘失败");
     } finally {
       setBusy(false);
     }
@@ -504,7 +506,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
             <h1>等待所有人<br /><em>围桌而坐</em></h1>
             <p>{data.room.occupiedHumans}/{data.room.totalHumans} 名人类已入座，{data.modelReadySeatIds.length}/{data.view.seats.filter((seat) => seat.controller === "llm").length} 个模型 API 已就绪。</p>
             {data.isHost && <button className="primary-action" disabled={busy || data.room.occupiedHumans < data.room.totalHumans || !modelsReady} onClick={() => post("start")}>
-              {busy ? <LoaderCircle className="spin" size={17} /> : <Play size={17} fill="currentColor" />} 开始发牌
+              {busy ? <LoaderCircle className="spin" size={17} /> : <Play size={17} fill="currentColor" />} {data.view.gameKind === "werewolf" ? "开始发牌" : "开始对局"}
             </button>}
             {data.isHost && <button className="danger-text" disabled={busy} onClick={() => void removeRoom()}><Trash2 size={15} /> 删除房间与密钥</button>}
             {!data.isHost && <div className="waiting-note">{data.viewerMode === "spectator" ? <Eye size={16} /> : <LoaderCircle className="spin" size={16} />} {data.viewerMode === "spectator" ? "公开观战中，私密身份与行动不会显示" : "等待房主开始牌局"}</div>}
@@ -518,7 +520,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
               return <div className={`lobby-seat ${ready ? "occupied" : ""}`} key={seat.id}>
                 <span className="seat-index">{String(seat.id).padStart(2, "0")}</span>
                 <span className="seat-controller">{controllerIcon(seat.controller)}</span>
-                <div><strong>{seat.name}</strong><small>{controllerLabel(seat.controller)} · {seat.controller === "llm" ? (ready ? `${modelConfiguration?.provider ?? seat.model?.provider ?? "模型"} / ${modelConfiguration?.model ?? seat.model?.model ?? "已配置"}` : "等待 API 配置") : (seat.connected ? "已就绪" : "等待加入")}</small></div>
+                <div><strong>{seat.name}</strong><small>{controllerLabel(seat.controller)} · {seat.controller === "llm" ? (ready ? `${modelConfiguration?.source === "platform" ? "平台" : modelConfiguration?.provider ?? seat.model?.provider ?? "模型"} / ${modelConfiguration?.model ?? seat.model?.model ?? "已配置"}` : "等待 API 配置") : (seat.connected ? "已就绪" : "等待加入")}</small></div>
                 {canInvite && <button aria-label={`生成并复制 ${seat.id} 号邀请`} disabled={busy} onClick={() => void copyInvite(seat.id)}>{copied === seat.id ? <Check size={15} /> : <Copy size={15} />}</button>}
                 {ready && <Check size={15} className="ready-check" />}
               </div>;
@@ -537,6 +539,7 @@ export function GameRoom({ roomId }: { roomId: string }) {
           </section>}
           {data.isHost && data.modelConfigurations.length > 0 && <ModelSetupPanel
             configurations={data.modelConfigurations}
+            platformModel={data.platformModel}
             seats={data.view.seats}
             busy={busy}
             onSave={saveModelConfiguration}
@@ -545,6 +548,18 @@ export function GameRoom({ roomId }: { roomId: string }) {
         </div>
       </main>
     );
+  }
+
+  if (data.view.generic) {
+    return <GenericArena
+      data={data}
+      roomId={roomId}
+      busy={busy}
+      error={error}
+      connectionState={connectionState}
+      refresh={refresh}
+      submit={submitAction}
+    />;
   }
 
   return (
@@ -637,9 +652,100 @@ export function GameRoom({ roomId }: { roomId: string }) {
       </div>}
 
       {error && <div className="game-error" role="alert">{error}</div>}
-      {data.view.status === "ended" && <div className="result-banner"><small>FINAL VERDICT</small><strong>{data.view.winner === "good" ? "好人胜利" : data.view.winner === "wolves" ? "狼人胜利" : "平局"}</strong><span>{data.view.winningReason}</span><div className="result-actions"><button disabled={busy} onClick={() => void downloadReplay()}><Download size={15} /> 导出复盘</button><Link href="/rooms/new">再开一局</Link></div></div>}
+      {data.view.status === "ended" && <div className="result-banner"><small>FINAL VERDICT</small><strong>{data.view.winner === "good" ? "好人胜利" : data.view.winner === "wolves" ? "狼人胜利" : "平局"}</strong><span>{data.view.winningReason}</span><div className="result-actions"><a className="replay-download" href={`/api/rooms/${roomId}/replay`} download={`ai-arena-${roomId}-replay.json`}><Download size={15} /> 导出复盘</a><Link href="/rooms/new">再开一局</Link></div></div>}
     </main>
   );
+}
+
+const XIANGQI_PIECES: Record<string, string> = {
+  rK: "帅", rA: "仕", rE: "相", rH: "马", rR: "车", rC: "炮", rP: "兵",
+  bK: "将", bA: "士", bE: "象", bH: "马", bR: "车", bC: "炮", bP: "卒",
+};
+
+function GenericArena({
+  data,
+  roomId,
+  busy,
+  error,
+  connectionState,
+  refresh,
+  submit,
+}: {
+  data: RoomResponse;
+  roomId: string;
+  busy: boolean;
+  error: string;
+  connectionState: ConnectionState;
+  refresh: () => Promise<void>;
+  submit: (action: GameAction) => Promise<void>;
+}) {
+  const generic = data.view.generic!;
+  const [clock, setClock] = useState(0);
+  useEffect(() => {
+    if (!data.automation.deadlineAt) return;
+    const tick = () => setClock(Date.now());
+    const timer = window.setInterval(tick, 1_000);
+    return () => window.clearInterval(timer);
+  }, [data.automation.deadlineAt]);
+  const ended = data.view.status === "ended";
+  const displayRound = Math.min(generic.round, generic.maxRounds);
+  const request = data.view.actionRequest;
+  const board = Array.isArray(generic.publicState.board) ? generic.publicState.board : [];
+  const isGo = generic.adapter === "go-v1";
+  const isXiangqi = generic.adapter === "xiangqi-v1";
+  const adapterLabel = generic.adapter === "market-v1" ? "经济市场"
+    : isGo ? "9 路围棋"
+      : isXiangqi ? "中国象棋"
+        : "通用策略竞技";
+  const turnModeLabel = generic.turnMode === "simultaneous" ? "同时行动" : generic.turnMode === "round-based" ? "分阶段轮次" : "顺序回合";
+  const remainingSeconds = data.automation.deadlineAt && clock
+    ? Math.max(0, Math.ceil((new Date(data.automation.deadlineAt).getTime() - clock) / 1_000))
+    : null;
+  return <main className={`generic-game-shell generic-${generic.adapter}`}>
+    <header className="game-topbar">
+      <Link href="/"><ArrowLeft size={17} /></Link>
+      <div className="game-title"><strong>{data.room.name}</strong><span>ROOM {roomId} · {adapterLabel}</span></div>
+      <div className="phase-chip"><Sparkles size={15} /> {ended ? `对局结束 · 共 ${displayRound} 轮` : `第 ${displayRound}/${generic.maxRounds} 轮 · ${generic.stage}`}</div>
+      <div className="topbar-right"><span><Activity size={14} /> {data.automation.pending && !data.automation.blocked ? "模型思考中" : `V${data.view.version}`}</span><span className={`connection-pill connection-${connectionState}`}><i /> {CONNECTION_LABELS[connectionState]}</span></div>
+    </header>
+    <div className="generic-game-layout">
+      <aside className="generic-status-panel">
+        <span className="panel-kicker">AUTHORITATIVE REFEREE</span>
+        <h1>{adapterLabel}</h1>
+        <p>{generic.prompts.publicSummary}</p>
+        <div className="generic-runtime-strip"><span>{turnModeLabel}</span><span>阶段 {generic.stageIndex + 1}/{generic.stageCount}</span><span>{remainingSeconds === null ? "等待裁判" : `剩余 ${remainingSeconds}s`}</span></div>
+        <div className="generic-private-state"><strong>{data.viewerMode === "spectator" ? "公开视角" : "我的私有状态"}</strong>{data.view.privateFacts.length ? data.view.privateFacts.map((fact) => <span key={fact}>{fact}</span>) : <span>本玩法没有可见的私有数据</span>}</div>
+        <div className="generic-seat-list">{data.view.seats.map((seat) => <div className={!ended && generic.waitingForSeatIds.includes(seat.id) ? "current" : ""} key={seat.id}><span>{String(seat.id).padStart(2, "0")}</span><strong>{seat.name}</strong><small>{generic.waitingForSeatIds.includes(seat.id) ? "待行动" : controllerLabel(seat.controller)}</small></div>)}</div>
+      </aside>
+
+      <section className="generic-play-surface">
+        {(isGo || isXiangqi) ? <div className={`generic-board ${isGo ? "go-board" : "xiangqi-board"}`} style={{ gridTemplateColumns: `repeat(9, 1fr)` }}>
+          {board.map((value, index) => <div className="board-cell" key={index} data-index={index}>
+            {isGo && Number(value) > 0 ? <i className={Number(value) === data.view.seats[0].id ? "black-stone" : "white-stone"} /> : null}
+            {isXiangqi && typeof value === "string" ? <i className={value.startsWith("r") ? "red-piece" : "black-piece"}>{XIANGQI_PIECES[value] ?? value}</i> : null}
+          </div>)}
+          {isXiangqi ? <span className="xiangqi-river">楚 河　　　汉 界</span> : null}
+        </div> : <div className="strategy-dashboard">
+          <div className="strategy-primary"><small>公开状态</small><strong>{generic.adapter === "market-v1" ? `市场价 ${generic.publicState.price}` : `第 ${displayRound} 轮`}</strong><p>所有状态变化由服务器裁判，模型无法直接修改。</p></div>
+          <div className="strategy-metrics">{Object.entries(generic.publicState).map(([key, value]) => <div key={key}><span>{key}</span><strong>{Array.isArray(value) ? value.join(" · ") : String(value)}</strong></div>)}</div>
+        </div>}
+        <div className="generic-action-area">
+          {ended ? <div className="generic-wait"><Check size={17} /> 对局已结束，终局结果已由裁判锁定</div>
+            : data.viewerMode === "spectator" ? <div className="generic-wait"><Eye size={17} /> 公开观战，私有状态与操作不会下发</div>
+            : request?.type === "generic_action" ? <><div><small>YOUR TURN · 剩余 {generic.actionsRemaining} 个动作</small><strong>{request.prompt}</strong></div><div className="generic-action-list">{(request.allowedActions ?? []).map((action) => <button disabled={busy} key={action.id} onClick={() => void submit({ type: "generic_action", seatId: request.seatId, actionId: action.id })}><strong>{action.label}</strong>{action.detail ? <small>{action.detail}</small> : null}</button>)}</div></>
+              : <div className="generic-wait"><LoaderCircle className="spin" size={17} /> 等待 {generic.waitingForSeatIds.join("、")} 号席完成行动</div>}
+        </div>
+      </section>
+
+      <aside className="chronicle-panel generic-chronicle">
+        <div className="panel-heading"><div><span className="panel-kicker">PUBLIC LEDGER</span><strong>裁判纪事</strong></div><button onClick={() => void refresh()} aria-label="刷新"><RefreshCw size={15} /></button></div>
+        <div className="event-stream">{data.view.events.toReversed().slice(0, 40).map((event) => <div className={`event-line event-${event.type}`} key={event.id}><span>{event.sequence}</span><div><small>第 {Math.min(event.day, displayRound)} 轮</small><p>{event.message}</p></div></div>)}</div>
+      </aside>
+    </div>
+    {data.automation.blocked ? <div className="automation-blocked" role="alert"><AlertTriangle size={17} /><div><strong>{data.automation.blocked.seatId} 号模型调用已暂停</strong><span>{data.automation.blocked.message}</span></div></div> : null}
+    {error ? <div className="game-error" role="alert">{error}</div> : null}
+    {ended ? <div className="result-banner"><small>FINAL VERDICT</small><strong>{data.view.winner === "draw" ? "对局平局" : `${generic.winnerSeatIds.join("、")} 号获胜`}</strong><span>{data.view.winningReason}</span><div className="result-actions"><a className="replay-download" href={`/api/rooms/${roomId}/replay`} download={`ai-arena-${roomId}-replay.json`}><Download size={15} /> 导出复盘</a><Link href="/rooms/new">再开一局</Link></div></div> : null}
+  </main>;
 }
 
 function ModelOperations({
@@ -651,18 +757,19 @@ function ModelOperations({
   budget: NonNullable<RoomResponse["modelBudget"]>;
   runs: RoomResponse["modelRuns"];
   busy: boolean;
-  onUpdateBudget: (maxTurns: number, maxTokens: number) => Promise<void>;
+  onUpdateBudget: (maxTurns: number, maxTokens: number, maxOutputTokensPerTurn: number) => Promise<void>;
 }) {
   const [editing, setEditing] = useState(false);
   const [maxTurns, setMaxTurns] = useState(budget.maxTurns);
   const [maxTokens, setMaxTokens] = useState(budget.maxTokens);
-  const tokens = budget.inputTokens + budget.outputTokens;
+  const [maxOutputTokensPerTurn, setMaxOutputTokensPerTurn] = useState(budget.maxOutputTokensPerTurn ?? 900);
+  const tokens = budget.inputTokens + budget.outputTokens + (budget.unreportedTokens ?? 0) + (budget.reservedTokens ?? 0);
   const percent = Math.min(100, Math.max(budget.turnsStarted / budget.maxTurns, tokens / budget.maxTokens) * 100);
   const recent = runs.slice(-5).toReversed();
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    await onUpdateBudget(maxTurns, maxTokens);
+    await onUpdateBudget(maxTurns, maxTokens, maxOutputTokensPerTurn);
     setEditing(false);
   }
 
@@ -673,6 +780,7 @@ function ModelOperations({
     {editing && <form className="budget-form" onSubmit={submit}>
       <label>回合<input type="number" min="10" max="2000" value={maxTurns} onChange={(event) => setMaxTurns(Number(event.target.value))} /></label>
       <label>Token<input type="number" min="10000" max="50000000" step="10000" value={maxTokens} onChange={(event) => setMaxTokens(Number(event.target.value))} /></label>
+      <label>单次输出<input type="number" min="64" max="8192" step="64" value={maxOutputTokensPerTurn} onChange={(event) => setMaxOutputTokensPerTurn(Number(event.target.value))} /></label>
       <button disabled={busy}>保存</button>
     </form>}
     <div className="run-list">
@@ -685,17 +793,20 @@ function ModelOperations({
 
 function ModelSetupPanel({
   configurations,
+  platformModel,
   seats,
   busy,
   onSave,
   onClear,
 }: {
   configurations: ModelConfiguration[];
+  platformModel: PlatformModelConfiguration | null;
   seats: GameView["seats"];
   busy: boolean;
   onSave: (seatIds: number[], input: {
-    provider: string;
-    model: string;
+    source: "user" | "platform";
+    provider?: string;
+    model?: string;
     apiKey?: string;
     baseUrl?: string;
     temperature: number;
@@ -705,6 +816,7 @@ function ModelSetupPanel({
 }) {
   const [activeSeatId, setActiveSeatId] = useState(() => configurations.find((item) => !item.configured)?.seatId ?? configurations[0]?.seatId ?? 1);
   const active = configurations.find((item) => item.seatId === activeSeatId) ?? configurations[0];
+  const [source, setSource] = useState<"user" | "platform">(active?.source ?? "user");
   const [provider, setProvider] = useState(active?.provider ?? "openai");
   const [model, setModel] = useState(active?.model ?? "gpt-4.1-mini");
   const [apiKey, setApiKey] = useState("");
@@ -717,6 +829,7 @@ function ModelSetupPanel({
     const next = configurations.find((item) => item.seatId === seatId);
     if (!next) return;
     setActiveSeatId(seatId);
+    setSource(next.source);
     setProvider(next.provider);
     setModel(next.model);
     setApiKey("");
@@ -732,10 +845,11 @@ function ModelSetupPanel({
       ? configurations.filter((item) => !item.configured || item.seatId === activeSeatId).map((item) => item.seatId)
       : [activeSeatId];
     await onSave(targets, {
-      provider,
-      model,
-      apiKey: apiKey || undefined,
-      baseUrl: provider === "compatible" ? baseUrl : undefined,
+      source,
+      provider: source === "user" ? provider : undefined,
+      model: source === "user" ? model : undefined,
+      apiKey: source === "user" ? apiKey || undefined : undefined,
+      baseUrl: source === "user" && provider === "compatible" ? baseUrl : undefined,
       temperature,
       strategy: strategy || undefined,
     });
@@ -748,8 +862,8 @@ function ModelSetupPanel({
   return (
     <section className="model-setup-panel">
       <div className="model-setup-heading">
-        <div><span className="panel-kicker">MODEL CREDENTIALS</span><h2><KeyRound size={19} /> 按席位接入大模型 API</h2></div>
-        <p>密钥经 HTTPS 提交后只在服务端加密保存，不会回传浏览器，也不会进入提示词或对局日志。</p>
+        <div><span className="panel-kicker">MODEL ACCESS</span><h2><KeyRound size={19} /> 选择模型 API 来源</h2></div>
+        <p>每个席位可使用玩家自带 API，或使用平台托管模型。玩家密钥只在服务端加密保存；平台密钥不会写入房间数据或下发浏览器。</p>
       </div>
       <div className="model-seat-tabs">
         {configurations.map((configuration) => <button
@@ -763,22 +877,31 @@ function ModelSetupPanel({
         </button>)}
       </div>
       <form className="model-seat-form" onSubmit={submit}>
-        <div className="model-form-title"><strong>{String(activeSeatId).padStart(2, "0")} 号 · {seat?.name}</strong><span>{active.configured ? "已配置，留空密钥可保持原值" : "尚未配置"}</span></div>
+        <div className="model-form-title"><strong>{String(activeSeatId).padStart(2, "0")} 号 · {seat?.name}</strong><span>{active.configured ? `${active.source === "platform" ? "平台托管" : "自带 API"}已配置` : "尚未配置"}</span></div>
+        <div className="model-source-switch" role="group" aria-label="模型 API 来源">
+          <button type="button" className={source === "user" ? "active" : ""} onClick={() => setSource("user")}><KeyRound size={15} /><span><strong>自带 API</strong><small>使用玩家提供的密钥</small></span></button>
+          <button type="button" className={source === "platform" ? "active" : ""} onClick={() => setSource("platform")}><Sparkles size={15} /><span><strong>平台 API</strong><small>{platformModel?.available ? "无需填写密钥" : "服务方尚未配置"}</small></span></button>
+        </div>
+        {source === "user" ? <>
         <label><span>API 提供商</span><select value={provider} onChange={(event) => {
           const next = event.target.value;
           setProvider(next);
           setModel(MODEL_PROVIDERS.find((item) => item.id === next)?.defaultModel ?? "");
         }}>{MODEL_PROVIDERS.map((item) => <option value={item.id} key={item.id}>{item.label}</option>)}</select></label>
         <label><span>模型 ID</span><input value={model} onChange={(event) => setModel(event.target.value)} maxLength={120} required /></label>
-        <label><span>API Key</span><input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={active.configured ? "••••••••（留空保持原值）" : "仅本次提交使用"} maxLength={1000} required={!active.configured || copyToUnconfigured} autoComplete="off" spellCheck={false} /></label>
+        <label><span>API Key</span><input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={active.configured && active.source === "user" ? "••••••••（留空保持原值）" : "仅本次提交使用"} maxLength={1000} required={!active.configured || active.source !== "user" || copyToUnconfigured} autoComplete="off" spellCheck={false} /></label>
         {provider === "compatible" && <label><span>兼容 API Base URL</span><input type="url" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://your-allowed-host.example/v1" maxLength={300} required /></label>}
+        </> : <div className={`platform-model-card ${platformModel?.available ? "available" : "unavailable"}`}>
+          <Sparkles size={18} />
+          <div><strong>{platformModel?.label ?? "平台托管模型"}</strong><span>{platformModel?.available ? `${platformModel.provider} / ${platformModel.model}` : "平台管理员需要先配置服务端模型凭据"}</span><small>每房间最多 {platformModel?.maxTurnsPerRoom ?? 0} 次调用 · {(platformModel?.maxTokensPerRoom ?? 0).toLocaleString()} Token；每账号每日最多 {platformModel?.maxTurnsPerUserDay ?? 0} 回合 / {(platformModel?.maxTokensPerUserDay ?? 0).toLocaleString()} Token</small><small>{platformModel?.billingNotice}</small></div>
+        </div>}
         <label><span>温度 · {temperature.toFixed(1)}</span><input type="range" min="0" max="2" step="0.1" value={temperature} onChange={(event) => setTemperature(Number(event.target.value))} /></label>
         <label className="strategy-field"><span>策略偏好（可选）</span><textarea value={strategy} onChange={(event) => setStrategy(event.target.value)} placeholder="例如：发言简洁、重视票型；不得覆盖规则和信息边界。" maxLength={600} /></label>
         <label className="copy-model-config"><input type="checkbox" checked={copyToUnconfigured} onChange={(event) => setCopyToUnconfigured(event.target.checked)} /><span>将这套配置复制到全部未配置模型席位</span></label>
-        <button className="save-model-config" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <KeyRound size={16} />} 加密保存</button>
+        <button className="save-model-config" disabled={busy || (source === "platform" && !platformModel?.available)}>{busy ? <LoaderCircle className="spin" size={16} /> : source === "platform" ? <Sparkles size={16} /> : <KeyRound size={16} />} {source === "platform" ? "使用平台 API" : "加密保存"}</button>
         {active.configured && <button type="button" className="danger-text" disabled={busy} onClick={() => void onClear(activeSeatId)}><Trash2 size={14} /> 清除此席位的 API 配置</button>}
       </form>
-      <p className="model-privacy-note"><AlertTriangle size={14} /> 开局后，参与者的公开发言会作为游戏观察发送给相应模型提供商；请勿在发言中提交密码、密钥或个人敏感信息。</p>
+      <p className="model-privacy-note"><AlertTriangle size={14} /> 两种模式都会把对局中的公开发言发送给对应模型提供商；请勿在发言中提交密码、密钥或个人敏感信息。平台调用受独立硬额度限制。</p>
     </section>
   );
 }
@@ -806,6 +929,13 @@ function ActionDock({
 }) {
   if (view.status === "ended") return null;
   if (!request) return <div className="action-dock waiting"><LoaderCircle className="spin" size={17} /><div><strong>等待其他席位完成行动</strong><span>页面会自动同步最新裁决。</span></div></div>;
+
+  if (request.type === "generic_action") {
+    return <div className="action-dock generic-action-dock">
+      <div className="action-copy"><small>YOUR TURN</small><strong>{request.prompt}</strong></div>
+      <div className="generic-action-list">{(request.allowedActions ?? []).map((action) => <button disabled={busy} key={action.id} onClick={() => void submit({ type: "generic_action", seatId: request.seatId, actionId: action.id })}><strong>{action.label}</strong>{action.detail ? <small>{action.detail}</small> : null}</button>)}</div>
+    </div>;
+  }
 
   const targetSeats = request.allowedTargets.map((id) => view.seats.find((seat) => seat.id === id)!).filter(Boolean);
   if (request.type === "sheriff_nominate") {

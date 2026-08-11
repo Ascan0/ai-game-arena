@@ -9,6 +9,14 @@
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --passWithNoTests",
+    "test:csp": "node scripts/check-csp-nonce.mjs",
+    "test:e2e": "playwright test",
+    "test:postgres": "node --env-file-if-exists=.env.local node_modules/vitest/vitest.mjs run src/server/postgres.integration.test.ts",
+    "db:migrate": "node scripts/migrate-postgres.mjs",
+    "db:create:test": "node scripts/create-test-database.mjs",
+    "db:grant": "node scripts/configure-app-role.mjs",
+    "db:grant:test": "node scripts/configure-app-role.mjs --include-test",
+    "db:migrate:test": "node scripts/migrate-postgres.mjs --test",
     "test:watch": "vitest"
   },
   "dependencies": {

@@ -3,6 +3,7 @@ import {
   applyAction,
   chooseBotAction,
   createGame,
+  createGenericGame,
   getActionRequests,
   projectGame,
   startGame,
@@ -10,12 +11,14 @@ import {
   type ControllerType,
   type GameAction,
   type ModelProfile,
+  type Role,
+  type SeriesFormat,
 } from "@ai-arena/game-core";
-import { createModelGateway } from "@ai-arena/model-gateway";
+import { createModelGateway, estimateModelTurnBudget, type ModelTurnResult } from "@ai-arena/model-gateway";
 import { decryptApiKey, encryptApiKey } from "../model-credentials";
 import { validateProviderConfig } from "../model-config";
 import { getRoomRepository } from "./repository";
-import { buildMatchArchive, replayMatches } from "./archive";
+import { buildMatchArchive, matchDisplayDay, replayMatches } from "./archive";
 import { createToken, hashToken, tokenMatches } from "./tokens";
 import type {
   AutomationJob,
@@ -23,6 +26,7 @@ import type {
   ModelSeatConfiguration,
   NewAutomationJob,
   RoomRecord,
+  RoomRepository,
   RoomSummary,
   RoomViewResponse,
   RoomReplayResponse,
@@ -36,6 +40,10 @@ import type {
 } from "./types";
 import { publishRoomDeleted, publishRoomRevision } from "./events";
 import { resolveRulePackageForRoom } from "../rules/service";
+import { observeModelTurn } from "../operations/metrics";
+import { getPlatformModelConfig, getPlatformModelPublicConfig, requirePlatformModelConfig } from "../platform-model";
+import { cancelPlatformUsage, PlatformUsageLimitError, reservePlatformUsage, settlePlatformUsage } from "../platform-usage";
+import { getAuthRepository } from "../auth/repository";
 
 export interface CreateRoomOptions {
   name: string;
@@ -44,20 +52,48 @@ export interface CreateRoomOptions {
   llmCount: number;
   isPublic: boolean;
   autoStart?: boolean;
-  seed?: string;
   model?: ModelProfile;
   maxModelTurns?: number;
   maxModelTokens?: number;
+  maxModelOutputTokens?: number;
   rulePackage?: { id: string; version: number };
 }
 
 export interface ConfigureModelSeatOptions {
-  provider: string;
-  model: string;
+  source?: "user" | "platform";
+  provider?: string;
+  model?: string;
   apiKey?: string;
   baseUrl?: string;
   temperature: number;
   strategy?: string;
+}
+
+export interface AutomatedSeriesSeat {
+  entrantId: string;
+  seatId: number;
+  name: string;
+  role: Role;
+  provider: string;
+  model: string;
+  apiKey: string;
+  baseUrl?: string;
+  temperature: number;
+  strategy?: string;
+}
+
+export interface CreateAutomatedSeriesRoomOptions {
+  roomId?: string;
+  seriesId: string;
+  round: number;
+  format: SeriesFormat;
+  seriesName: string;
+  isPublic: boolean;
+  seed: string;
+  seats: AutomatedSeriesSeat[];
+  rulePackage?: { id: string; version: number };
+  maxModelTurns: number;
+  maxModelTokens: number;
 }
 
 function roomId(): string {
@@ -71,10 +107,14 @@ function summarize(room: RoomRecord): RoomSummary {
     name: room.name,
     isPublic: room.isPublic,
     status: room.game.status,
-    day: room.game.day,
+    gameKind: room.game.gameKind ?? "werewolf",
+    day: room.game.generic
+      ? Math.min(room.game.generic.round, room.game.generic.blueprint.limits.maxRounds)
+      : room.game.day,
     occupiedHumans: humanSeats.filter((seat) => isSeatPresent(room, seat.id)).length,
     totalHumans: humanSeats.length,
     rulePackage: room.rulePackage ? structuredClone(room.rulePackage) : undefined,
+    series: room.series ? structuredClone(room.series) : undefined,
     createdAt: room.createdAt,
   };
 }
@@ -87,8 +127,10 @@ function controllerFor(index: number, humanCount: number, llmCount: number): Con
 
 function normalizeRoom(room: RoomRecord): RoomRecord {
   room.modelCredentials ??= [];
+  for (const credential of room.modelCredentials) credential.source ??= "user";
   room.modelRuns ??= [];
   room.automationBlock ??= null;
+  room.genericActionDeadline ??= null;
   room.modelBudget ??= {
     maxTurns: 300,
     maxTokens: 2_000_000,
@@ -96,6 +138,9 @@ function normalizeRoom(room: RoomRecord): RoomRecord {
     inputTokens: room.modelRuns.reduce((sum, run) => sum + (run.inputTokens ?? 0), 0),
     outputTokens: room.modelRuns.reduce((sum, run) => sum + (run.outputTokens ?? 0), 0),
   };
+  room.modelBudget.maxOutputTokensPerTurn ??= 900;
+  room.modelBudget.reservedTokens ??= 0;
+  room.modelBudget.unreportedTokens ??= 0;
   room.agentMemories ??= [];
   room.replayInitialGame ??= null;
   room.actionHistory ??= [];
@@ -154,19 +199,49 @@ function wakeAutomationWorker(): void {
 }
 
 function prepareAutomation(room: RoomRecord): NewAutomationJob | null {
-  if (room.game.status !== "playing") return null;
+  if (room.game.status !== "playing") {
+    room.genericActionDeadline = null;
+    return null;
+  }
   for (let step = 0; step < 200; step += 1) {
-    const request = getActionRequests(room.game).find((item) => {
+    const requests = getActionRequests(room.game);
+    if (room.game.generic && requests.length > 0) {
+      const turnSerial = room.game.generic.turnSerial ?? 1;
+      const seatIds = requests.map((request) => request.seatId).toSorted((left, right) => left - right);
+      if (room.genericActionDeadline?.turnSerial !== turnSerial) {
+        room.genericActionDeadline = {
+          turnSerial,
+          seatIds,
+          expiresAt: new Date(Date.now() + room.game.generic.blueprint.limits.actionTimeoutSeconds * 1_000).toISOString(),
+        };
+      } else {
+        room.genericActionDeadline.seatIds = seatIds;
+      }
+    } else {
+      room.genericActionDeadline = null;
+    }
+    const request = requests.find((item) => {
       const controller = room.game.seats.find((seat) => seat.id === item.seatId)?.controller;
       return controller === "bot" || controller === "llm";
     });
-    if (!request) return null;
+    if (!request) {
+      const timeoutRequest = requests[0];
+      if (!timeoutRequest || !room.game.generic || !room.genericActionDeadline) return null;
+      return {
+        id: `${room.id}:timeout:${room.game.version}:${timeoutRequest.seatId}`,
+        kind: "generic_timeout",
+        roomId: room.id,
+        seatId: timeoutRequest.seatId,
+        expectedGameVersion: room.game.version,
+        availableAt: room.genericActionDeadline.expiresAt,
+      };
+    }
     const seat = room.game.seats.find((item) => item.id === request.seatId)!;
     if (seat.controller === "bot") {
       applyRecordedAction(room, chooseBotAction(room.game, request));
       continue;
     }
-    if (!seat.model || !credentialFor(room, seat.id)) {
+    if (!seat.model || !credentialIsReady(credentialFor(room, seat.id))) {
       room.automationBlock = {
         seatId: seat.id,
         message: "该模型席位尚未配置 API",
@@ -176,6 +251,7 @@ function prepareAutomation(room: RoomRecord): NewAutomationJob | null {
     }
     return {
       id: `${room.id}:${room.game.version}:${seat.id}`,
+      kind: "model_turn",
       roomId: room.id,
       seatId: seat.id,
       expectedGameVersion: room.game.version,
@@ -197,6 +273,11 @@ function credentialFor(room: RoomRecord, seatId: number): SeatModelCredential | 
   return room.modelCredentials.find((credential) => credential.seatId === seatId) ?? null;
 }
 
+function credentialIsReady(credential: SeatModelCredential | null): boolean {
+  if (!credential) return false;
+  return credential.source === "platform" ? Boolean(getPlatformModelConfig()) : Boolean(credential.apiKey);
+}
+
 function modelConfigurationViews(room: RoomRecord): ModelSeatConfiguration[] {
   return room.game.seats
     .filter((seat) => seat.controller === "llm")
@@ -204,19 +285,20 @@ function modelConfigurationViews(room: RoomRecord): ModelSeatConfiguration[] {
       const credential = credentialFor(room, seat.id);
       return {
         seatId: seat.id,
+        source: credential?.source ?? "user",
         provider: credential?.provider ?? seat.model?.provider ?? "openai",
         model: credential?.model ?? seat.model?.model ?? "gpt-4.1-mini",
         temperature: credential?.temperature ?? seat.model?.temperature ?? 0.7,
         baseUrl: credential?.baseUrl,
         strategy: credential?.strategy,
-        configured: Boolean(credential),
+        configured: credentialIsReady(credential),
         updatedAt: credential?.updatedAt,
       };
     });
 }
 
 function allModelsConfigured(room: RoomRecord): boolean {
-  return room.game.seats.every((seat) => seat.controller !== "llm" || Boolean(credentialFor(room, seat.id)));
+  return room.game.seats.every((seat) => seat.controller !== "llm" || credentialIsReady(credentialFor(room, seat.id)));
 }
 
 function hasAutomatedRequest(room: RoomRecord): boolean {
@@ -238,24 +320,119 @@ function safeModelError(error: unknown): string {
   return "模型调用失败";
 }
 
+function chargedModelTokens(room: RoomRecord): number {
+  return room.modelBudget.inputTokens
+    + room.modelBudget.outputTokens
+    + (room.modelBudget.unreportedTokens ?? 0)
+    + (room.modelBudget.reservedTokens ?? 0);
+}
+
+async function persistSuccessfulModelTurn(
+  repository: RoomRepository,
+  job: AutomationJob,
+  seatId: number,
+  reservation: number,
+  result: ModelTurnResult,
+): Promise<"applied" | "obsolete"> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const found = await repository.get(job.roomId);
+    if (!found) return "obsolete";
+    const current = normalizeRoom(found);
+    const expectedTurnStillActive = current.game.status === "playing" && current.game.version === job.expectedGameVersion;
+    current.modelBudget.reservedTokens = Math.max(0, (current.modelBudget.reservedTokens ?? 0) - reservation);
+    if (!expectedTurnStillActive) {
+      current.modelBudget.unreportedTokens = (current.modelBudget.unreportedTokens ?? 0) + reservation;
+      try {
+        await saveUpdated(current, current.revision);
+        return "obsolete";
+      } catch (error) {
+        if (error instanceof Error && error.message === "ROOM_VERSION_CONFLICT") continue;
+        throw error;
+      }
+    }
+    applyRecordedAction(current, result.action);
+    if (result.memory) {
+      current.agentMemories = [
+        ...current.agentMemories.filter((memory) => memory.seatId !== seatId),
+        { seatId, summary: result.memory, sourceGameVersion: current.game.version, updatedAt: new Date().toISOString() },
+      ];
+    }
+    current.automationBlock = null;
+    current.modelRuns.push({
+      seatId,
+      provider: result.provider,
+      model: result.model,
+      latencyMs: result.latencyMs,
+      inputTokens: result.usage?.inputTokens,
+      outputTokens: result.usage?.outputTokens,
+      status: "success",
+      createdAt: new Date().toISOString(),
+    });
+    if (result.usage?.inputTokens !== undefined && result.usage.outputTokens !== undefined) {
+      current.modelBudget.inputTokens += result.usage.inputTokens;
+      current.modelBudget.outputTokens += result.usage.outputTokens;
+      current.modelBudget.unreportedTokens = (current.modelBudget.unreportedTokens ?? 0)
+        + Math.max(0, reservation - result.usage.inputTokens - result.usage.outputTokens);
+    } else {
+      current.modelBudget.unreportedTokens = (current.modelBudget.unreportedTokens ?? 0) + reservation;
+    }
+    try {
+      await saveUpdated(current, current.revision);
+      return "applied";
+    } catch (error) {
+      if (error instanceof Error && error.message === "ROOM_VERSION_CONFLICT") continue;
+      throw error;
+    }
+  }
+  throw new Error("ROOM_VERSION_CONFLICT");
+}
+
 export async function processAutomationJob(job: AutomationJob, workerId: string): Promise<void> {
   const repository = getRoomRepository();
   const found = await repository.get(job.roomId);
   const room = found ? normalizeRoom(found) : null;
   if (!room || room.game.status !== "playing" || room.game.version !== job.expectedGameVersion) {
+    if (job.kind === "model_turn") observeModelTurn("discarded");
+    await repository.completeJob(job.id, workerId);
+    return;
+  }
+  if (job.kind === "generic_timeout") {
+    const request = getActionRequests(room.game).find((item) => item.seatId === job.seatId);
+    if (!room.game.generic || !request) {
+      await repository.completeJob(job.id, workerId);
+      return;
+    }
+    const revision = room.revision;
+    applyRecordedAction(room, { type: "generic_timeout", seatId: request.seatId });
+    room.automationBlock = null;
+    await saveUpdated(room, revision);
     await repository.completeJob(job.id, workerId);
     return;
   }
   const request = getActionRequests(room.game).find((item) => item.seatId === job.seatId);
   const seat = room.game.seats.find((item) => item.id === job.seatId);
   const credential = credentialFor(room, job.seatId);
-  if (!request || seat?.controller !== "llm" || !seat.model || !credential) {
+  if (!request || seat?.controller !== "llm" || !seat.model || !credentialIsReady(credential)) {
+    observeModelTurn("discarded");
     await repository.completeJob(job.id, workerId);
     return;
   }
   let revision = room.revision;
-  const consumedTokens = room.modelBudget.inputTokens + room.modelBudget.outputTokens;
-  if (room.modelBudget.turnsStarted >= room.modelBudget.maxTurns || consumedTokens >= room.modelBudget.maxTokens) {
+  const platform = credential?.source === "platform" ? requirePlatformModelConfig() : null;
+  const roomTokensBeforeReservation = chargedModelTokens(room);
+  if (platform && room.modelBudget.turnsStarted >= platform.maxTurnsPerRoom) {
+    observeModelTurn("budget_exhausted");
+    const message = "本房间的平台模型调用额度已耗尽";
+    room.automationBlock = { seatId: seat.id, message, createdAt: new Date().toISOString() };
+    room.revision = revision + 1;
+    room.updatedAt = new Date().toISOString();
+    await repository.save(room, revision);
+    publishRoomRevision(room.id, room.revision);
+    await repository.failJob(job.id, workerId, message);
+    return;
+  }
+  if (room.modelBudget.turnsStarted >= room.modelBudget.maxTurns) {
+    observeModelTurn("budget_exhausted");
     const message = "房间模型调用预算已耗尽";
     room.automationBlock = { seatId: seat.id, message, createdAt: new Date().toISOString() };
     room.revision = revision + 1;
@@ -265,58 +442,110 @@ export async function processAutomationJob(job: AutomationJob, workerId: string)
     await repository.failJob(job.id, workerId, message);
     return;
   }
+  const profile = platform
+    ? { provider: platform.provider, model: platform.model, temperature: credential!.temperature }
+    : seat.model;
+  const turnBase = {
+    view: projectGame(room.game, seat.id),
+    request,
+    profile,
+    credentials: {
+      apiKey: platform ? platform.apiKey : decryptApiKey(credential!.apiKey!, room.id, seat.id),
+      baseUrl: platform?.baseUrl ?? credential!.baseUrl,
+    },
+    strategy: credential!.strategy,
+    memory: memoryFor(room, seat.id),
+    seatName: seat.name,
+  };
+  const hardTokenLimit = Math.min(room.modelBudget.maxTokens, platform?.maxTokensPerRoom ?? Number.MAX_SAFE_INTEGER);
+  const remainingTokens = hardTokenLimit - roomTokensBeforeReservation;
+  const configuredOutputLimit = Math.max(64, Math.min(8_192, room.modelBudget.maxOutputTokensPerTurn ?? 900));
+  let low = 64;
+  let high = configuredOutputLimit;
+  let affordableOutputLimit = 0;
+  while (low <= high) {
+    const candidate = Math.floor((low + high) / 2);
+    const estimate = estimateModelTurnBudget({ ...turnBase, maxOutputTokens: candidate });
+    if (estimate.totalTokenUpperBound <= remainingTokens) {
+      affordableOutputLimit = candidate;
+      low = candidate + 1;
+    } else {
+      high = candidate - 1;
+    }
+  }
+  if (affordableOutputLimit < 64) {
+    observeModelTurn("budget_exhausted");
+    const message = platform && platform.maxTokensPerRoom <= room.modelBudget.maxTokens
+      ? "本房间的平台模型 Token 硬上限不足以安全发起下一次调用"
+      : "房间 Token 硬上限不足以安全发起下一次调用";
+    room.automationBlock = { seatId: seat.id, message, createdAt: new Date().toISOString() };
+    room.revision = revision + 1;
+    room.updatedAt = new Date().toISOString();
+    await repository.save(room, revision);
+    publishRoomRevision(room.id, room.revision);
+    await repository.failJob(job.id, workerId, message);
+    return;
+  }
+  const turnInput = { ...turnBase, maxOutputTokens: affordableOutputLimit };
+  const reservation = estimateModelTurnBudget(turnInput).totalTokenUpperBound;
+  let platformReservationActive = false;
+  let platformReservationSettled = false;
+  if (platform) {
+    if (!room.hostUserId) throw new Error("平台模型房间缺少所属账号");
+    try {
+      await reservePlatformUsage(job.id, room.hostUserId, reservation);
+      platformReservationActive = true;
+    } catch (error) {
+      if (!(error instanceof PlatformUsageLimitError)) throw error;
+      observeModelTurn("budget_exhausted");
+      const message = error.message;
+      room.automationBlock = { seatId: seat.id, message, createdAt: new Date().toISOString() };
+      room.revision = revision + 1;
+      room.updatedAt = new Date().toISOString();
+      await repository.save(room, revision);
+      publishRoomRevision(room.id, room.revision);
+      await repository.failJob(job.id, workerId, message);
+      return;
+    }
+  }
   room.modelBudget.turnsStarted += 1;
+  room.modelBudget.reservedTokens = (room.modelBudget.reservedTokens ?? 0) + reservation;
   room.revision = revision + 1;
   room.updatedAt = new Date().toISOString();
-  await repository.save(room, revision);
+  try {
+    await repository.save(room, revision);
+  } catch (error) {
+    if (platformReservationActive) await cancelPlatformUsage(job.id);
+    throw error;
+  }
   publishRoomRevision(room.id, room.revision);
   revision = room.revision;
   try {
-    const result = await createModelGateway().completeTurn({
-      view: projectGame(room.game, seat.id),
-      request,
-      profile: seat.model,
-      credentials: {
-        apiKey: decryptApiKey(credential.apiKey, room.id, seat.id),
-        baseUrl: credential.baseUrl,
-      },
-      strategy: credential.strategy,
-      memory: memoryFor(room, seat.id),
-      seatName: seat.name,
-    });
-    applyRecordedAction(room, result.action);
-    if (result.memory) {
-      room.agentMemories = [
-        ...room.agentMemories.filter((memory) => memory.seatId !== seat.id),
-        {
-          seatId: seat.id,
-          summary: result.memory,
-          sourceGameVersion: room.game.version,
-          updatedAt: new Date().toISOString(),
-        },
-      ];
+    const result = await createModelGateway().completeTurn(turnInput);
+    if (platformReservationActive) {
+      const reported = result.usage?.inputTokens !== undefined && result.usage.outputTokens !== undefined
+        ? result.usage.inputTokens + result.usage.outputTokens
+        : 0;
+      await settlePlatformUsage(job.id, Math.max(reservation, reported));
+      platformReservationSettled = true;
     }
-    room.automationBlock = null;
-    room.modelRuns.push({
-      seatId: seat.id,
-      provider: result.provider,
-      model: result.model,
-      latencyMs: result.latencyMs,
-      inputTokens: result.usage?.inputTokens,
-      outputTokens: result.usage?.outputTokens,
-      status: "success",
-      createdAt: new Date().toISOString(),
-    });
-    room.modelBudget.inputTokens += result.usage?.inputTokens ?? 0;
-    room.modelBudget.outputTokens += result.usage?.outputTokens ?? 0;
-    await saveUpdated(room, revision);
+    const persisted = await persistSuccessfulModelTurn(repository, job, seat.id, reservation, result);
     await repository.completeJob(job.id, workerId);
+    observeModelTurn(persisted === "applied" ? "success" : "discarded");
   } catch (error) {
+    if (platformReservationActive && !platformReservationSettled) {
+      await settlePlatformUsage(job.id, reservation);
+      platformReservationSettled = true;
+    }
+    room.modelBudget.reservedTokens = Math.max(0, (room.modelBudget.reservedTokens ?? 0) - reservation);
+    room.modelBudget.unreportedTokens = (room.modelBudget.unreportedTokens ?? 0) + reservation;
     if (error instanceof Error && (error.message === "ROOM_VERSION_CONFLICT" || error.message === "GAME_VERSION_CONFLICT")) {
+      observeModelTurn("conflict");
       await repository.completeJob(job.id, workerId);
       return;
     }
     const message = safeModelError(error);
+    observeModelTurn("provider_error");
     room.modelRuns.push({
       seatId: seat.id,
       provider: seat.model.provider,
@@ -335,6 +564,7 @@ export async function processAutomationJob(job: AutomationJob, workerId: string)
       await repository.failJob(job.id, workerId, message);
     } catch (saveError) {
       if (saveError instanceof Error && saveError.message === "ROOM_VERSION_CONFLICT") {
+        observeModelTurn("conflict");
         await repository.completeJob(job.id, workerId);
         return;
       }
@@ -344,10 +574,10 @@ export async function processAutomationJob(job: AutomationJob, workerId: string)
 }
 
 export async function createRoom(options: CreateRoomOptions, actorUserId: string): Promise<CreatedRoom> {
-  if (options.humanCount < 1 || options.humanCount > 12) throw new Error("人类席位数必须为 1–12");
-  if (options.llmCount < 0 || options.humanCount + options.llmCount !== 12) throw new Error("API 模式下人类与模型席位必须合计 12 席");
+  if (options.humanCount < 1 || options.humanCount > 32) throw new Error("人类席位数必须为 1–32");
   if (options.maxModelTurns !== undefined && (options.maxModelTurns < 10 || options.maxModelTurns > 2_000)) throw new Error("模型回合预算必须为 10–2000");
   if (options.maxModelTokens !== undefined && (options.maxModelTokens < 10_000 || options.maxModelTokens > 50_000_000)) throw new Error("Token 预算必须为 10000–50000000");
+  if (options.maxModelOutputTokens !== undefined && (!Number.isInteger(options.maxModelOutputTokens) || options.maxModelOutputTokens < 64 || options.maxModelOutputTokens > 8_192)) throw new Error("单次输出 Token 上限必须为 64–8192");
   const id = roomId();
   const defaultModel = options.model ?? {
     provider: process.env.DEFAULT_LLM_PROVIDER ?? "openai",
@@ -356,19 +586,30 @@ export async function createRoom(options: CreateRoomOptions, actorUserId: string
   const selectedRulePackage = options.rulePackage
     ? await resolveRulePackageForRoom(actorUserId, options.rulePackage)
     : null;
-  const game = createGame({
+  const playerCount = selectedRulePackage?.playerCount ?? 12;
+  if (options.llmCount < 0 || options.humanCount + options.llmCount !== playerCount) {
+    throw new Error(`当前玩法要求人类与模型席位合计 ${playerCount} 席`);
+  }
+  const gameSeats = Array.from({ length: playerCount }, (_, index) => {
+    const controller = controllerFor(index, options.humanCount, options.llmCount);
+    return {
+      id: index + 1,
+      name: index === 0 ? options.hostName : controller === "human" ? `${index + 1}号玩家` : `${index + 1}号智能体`,
+      controller,
+      model: controller === "llm" ? defaultModel : undefined,
+    };
+  });
+  const game = selectedRulePackage?.kind === "generic" ? createGenericGame({
     id,
-    seed: options.seed,
-    seats: Array.from({ length: 12 }, (_, index) => {
-      const controller = controllerFor(index, options.humanCount, options.llmCount);
-      return {
-        id: index + 1,
-        name: index === 0 ? options.hostName : controller === "human" ? `${index + 1}号玩家` : `${index + 1}号智能体`,
-        controller,
-        model: controller === "llm" ? defaultModel : undefined,
-      };
-    }),
-    rules: selectedRulePackage?.rules,
+    seed: createToken(),
+    seats: gameSeats,
+    config: selectedRulePackage.config,
+  }) : createGame({
+    id,
+    seed: createToken(),
+    seats: gameSeats,
+    rules: selectedRulePackage?.kind === "werewolf" ? selectedRulePackage.rules : undefined,
+    roles: selectedRulePackage?.kind === "werewolf" ? selectedRulePackage.roles : undefined,
   });
   game.seats[0].connected = true;
   const now = new Date().toISOString();
@@ -401,9 +642,12 @@ export async function createRoom(options: CreateRoomOptions, actorUserId: string
     modelBudget: {
       maxTurns: options.maxModelTurns ?? 300,
       maxTokens: options.maxModelTokens ?? 2_000_000,
+      maxOutputTokensPerTurn: options.maxModelOutputTokens ?? 900,
       turnsStarted: 0,
       inputTokens: 0,
       outputTokens: 0,
+      reservedTokens: 0,
+      unreportedTokens: 0,
     },
     agentMemories: [],
     replayInitialGame: null,
@@ -422,6 +666,118 @@ export async function createRoom(options: CreateRoomOptions, actorUserId: string
   publishRoomRevision(room.id, room.revision);
   if (job) wakeAutomationWorker();
   return { roomId: id, started: room.game.status !== "lobby" };
+}
+
+export async function createAutomatedSeriesRoom(
+  options: CreateAutomatedSeriesRoomOptions,
+  actorUserId: string,
+): Promise<CreatedRoom> {
+  if (options.seats.length !== 12 || new Set(options.seats.map((seat) => seat.seatId)).size !== 12) {
+    throw new Error("系列赛每局必须配置 12 个唯一席位");
+  }
+  const seatIds = options.seats.map((seat) => seat.seatId).toSorted((left, right) => left - right);
+  if (seatIds.some((seatId, index) => seatId !== index + 1)) {
+    throw new Error("系列赛席位编号必须恰好为 1–12");
+  }
+  if (new Set(options.seats.map((seat) => seat.entrantId)).size !== 12) {
+    throw new Error("系列赛每局必须包含 12 名唯一智能体");
+  }
+  if (options.maxModelTurns < 10 || options.maxModelTurns > 2_000) throw new Error("模型回合预算必须为 10–2000");
+  if (options.maxModelTokens < 10_000 || options.maxModelTokens > 50_000_000) throw new Error("Token 预算必须为 10000–50000000");
+  const selectedRulePackage = options.rulePackage
+    ? await resolveRulePackageForRoom(actorUserId, options.rulePackage)
+    : null;
+  if (selectedRulePackage && selectedRulePackage.playerCount !== 12) throw new Error("公平系列赛当前只支持 12 人玩法");
+  if (selectedRulePackage?.kind === "generic") throw new Error("公平系列赛当前只支持狼人杀玩法");
+  const normalizedSeats = options.seats.toSorted((left, right) => left.seatId - right.seatId).map((seat) => {
+    const endpoint = validateProviderConfig(seat.provider, seat.baseUrl);
+    const apiKey = seat.apiKey.trim();
+    const model = seat.model.trim();
+    if (apiKey.length < 8 || apiKey.length > 1_000 || /[\r\n]/.test(apiKey)) throw new Error("API Key 格式不正确");
+    if (!model || model.length > 120 || /[\r\n]/.test(model)) throw new Error("模型名称格式不正确");
+    return { ...seat, provider: endpoint.provider, baseUrl: endpoint.baseUrl, apiKey, model };
+  });
+  const id = options.roomId ?? roomId();
+  if (!/^[A-Z0-9]{8}$/.test(id)) throw new Error("系列赛房间编号格式不正确");
+  let game = createGame({
+    id,
+    seed: options.seed,
+    seats: normalizedSeats.map((seat) => ({
+      id: seat.seatId,
+      name: seat.name,
+      controller: "llm",
+      model: { provider: seat.provider, model: seat.model, temperature: seat.temperature },
+    })),
+    roles: normalizedSeats.map((seat) => seat.role),
+    rules: selectedRulePackage?.kind === "werewolf" ? selectedRulePackage.rules : undefined,
+  });
+  const replayInitialGame = structuredClone(game);
+  game = startGame(game);
+  const now = new Date().toISOString();
+  const room: RoomRecord = {
+    id,
+    revision: 0,
+    name: `${options.seriesName} · 第 ${options.round} 局`,
+    isPublic: options.isPublic,
+    hostUserId: actorUserId,
+    hostTokenHash: "",
+    rulePackage: selectedRulePackage?.reference ?? {
+      id: "builtin-classic-werewolf-12",
+      version: 1,
+      base: CLASSIC_RULE_PACK_ID,
+      name: "经典预女猎白",
+    },
+    series: { id: options.seriesId, round: options.round, format: options.format },
+    access: [],
+    game,
+    modelCredentials: normalizedSeats.map((seat) => ({
+      seatId: seat.seatId,
+      provider: seat.provider,
+      model: seat.model,
+      temperature: seat.temperature,
+      baseUrl: seat.baseUrl,
+      strategy: seat.strategy?.trim() || undefined,
+      apiKey: encryptApiKey(seat.apiKey, id, seat.seatId),
+      updatedAt: now,
+    })),
+    modelRuns: [],
+    modelBudget: {
+      maxTurns: options.maxModelTurns,
+      maxTokens: options.maxModelTokens,
+      maxOutputTokensPerTurn: 900,
+      turnsStarted: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      reservedTokens: 0,
+      unreportedTokens: 0,
+    },
+    agentMemories: [],
+    replayInitialGame,
+    actionHistory: [],
+    processedMutationIds: [],
+    automationBlock: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const job = prepareAutomation(room);
+  const repository = getRoomRepository();
+  try {
+    await repository.create(room, job);
+  } catch (error) {
+    const existing = await repository.get(id);
+    if (
+      existing?.hostUserId === actorUserId
+      && existing.series?.id === options.seriesId
+      && existing.series.round === options.round
+      && existing.series.format === options.format
+    ) {
+      return { roomId: id, started: existing.game.status !== "lobby" };
+    }
+    throw error;
+  }
+  publishRoomRevision(room.id, room.revision);
+  if (job) wakeAutomationWorker();
+  return { roomId: id, started: true };
 }
 
 export async function joinRoom(id: string, actorUserId: string, inviteToken: string, playerName: string): Promise<{ seatId: number }> {
@@ -483,10 +839,13 @@ export async function getRoomView(id: string, actorUserId?: string | null): Prom
     inviteAvailableSeatIds: actorIsHost
       ? room.access.filter((access) => !access.userId && room.game.seats.find((seat) => seat.id === access.seatId)?.controller === "human").map((access) => access.seatId)
       : [],
-    modelReadySeatIds: room.modelCredentials.map((credential) => credential.seatId),
+    modelReadySeatIds: room.modelCredentials.filter((credential) => credentialIsReady(credential)).map((credential) => credential.seatId),
     modelConfigurations: actorIsHost ? modelConfigurationViews(room) : [],
+    platformModel: actorIsHost ? getPlatformModelPublicConfig() : null,
     automation: {
       pending: hasAutomatedRequest(room),
+      deadlineAt: room.genericActionDeadline?.expiresAt ?? null,
+      waitingForSeatIds: room.genericActionDeadline?.seatIds ?? [],
       blocked: actorIsHost
         ? room.automationBlock
         : room.automationBlock
@@ -572,24 +931,48 @@ export async function configureModelSeat(
   if (room.game.status !== "lobby") throw new Error("开局后不能更换模型配置");
   const seat = room.game.seats.find((item) => item.id === seatId);
   if (!seat || seat.controller !== "llm") throw new Error("该席位不是模型玩家");
-  const endpoint = validateProviderConfig(options.provider, options.baseUrl);
   const existing = credentialFor(room, seatId);
-  const key = options.apiKey?.trim();
-  if (!key && !existing) throw new Error("首次配置必须填写 API Key");
-  if (key && (key.length < 8 || key.length > 1_000 || /[\r\n]/.test(key))) throw new Error("API Key 格式不正确");
-  const model = options.model.trim();
-  if (!model || model.length > 120 || /[\r\n]/.test(model)) throw new Error("模型名称格式不正确");
   const now = new Date().toISOString();
-  const next: SeatModelCredential = {
-    seatId,
-    provider: endpoint.provider,
-    model,
-    temperature: options.temperature,
-    baseUrl: endpoint.baseUrl,
-    strategy: options.strategy?.trim() || undefined,
-    apiKey: key ? encryptApiKey(key, room.id, seatId) : existing!.apiKey,
-    updatedAt: now,
-  };
+  const source = options.source ?? "user";
+  let next: SeatModelCredential;
+  if (source === "platform") {
+    const platform = requirePlatformModelConfig();
+    const requireVerified = process.env.PLATFORM_LLM_REQUIRE_VERIFIED_ACCOUNT !== "false" && process.env.NODE_ENV === "production";
+    if (requireVerified) {
+      const actor = await getAuthRepository().getUserById(actorUserId);
+      if (!actor?.emailVerifiedAt) throw new Error("平台托管模型仅对已验证账号开放");
+    }
+    next = {
+      seatId,
+      source,
+      provider: platform.provider,
+      model: platform.model,
+      temperature: options.temperature,
+      baseUrl: platform.baseUrl,
+      strategy: options.strategy?.trim() || undefined,
+      updatedAt: now,
+    };
+  } else {
+    if (!options.provider || !options.model) throw new Error("自带 API 必须填写提供商和模型名称");
+    const endpoint = validateProviderConfig(options.provider, options.baseUrl);
+    const key = options.apiKey?.trim();
+    const reusableKey = existing?.source !== "platform" ? existing?.apiKey : undefined;
+    if (!key && !reusableKey) throw new Error("首次配置自带 API 必须填写 API Key");
+    if (key && (key.length < 8 || key.length > 1_000 || /[\r\n]/.test(key))) throw new Error("API Key 格式不正确");
+    const model = options.model.trim();
+    if (!model || model.length > 120 || /[\r\n]/.test(model)) throw new Error("模型名称格式不正确");
+    next = {
+      seatId,
+      source,
+      provider: endpoint.provider,
+      model,
+      temperature: options.temperature,
+      baseUrl: endpoint.baseUrl,
+      strategy: options.strategy?.trim() || undefined,
+      apiKey: key ? encryptApiKey(key, room.id, seatId) : reusableKey,
+      updatedAt: now,
+    };
+  }
   room.modelCredentials = [...room.modelCredentials.filter((item) => item.seatId !== seatId), next];
   seat.model = { provider: next.provider, model: next.model, temperature: next.temperature };
   if (room.automationBlock?.seatId === seatId) room.automationBlock = null;
@@ -696,9 +1079,11 @@ export async function updateModelBudget(
   actorUserId: string,
   maxTurns: number,
   maxTokens: number,
+  maxOutputTokensPerTurn = 900,
 ): Promise<void> {
   if (!Number.isInteger(maxTurns) || maxTurns < 10 || maxTurns > 2_000) throw new Error("模型回合预算必须为 10–2000");
   if (!Number.isInteger(maxTokens) || maxTokens < 10_000 || maxTokens > 50_000_000) throw new Error("Token 预算必须为 10000–50000000");
+  if (!Number.isInteger(maxOutputTokensPerTurn) || maxOutputTokensPerTurn < 64 || maxOutputTokensPerTurn > 8_192) throw new Error("单次输出 Token 上限必须为 64–8192");
   const repository = getRoomRepository();
   const found = await repository.get(id);
   const room = found ? normalizeRoom(found) : null;
@@ -706,8 +1091,9 @@ export async function updateModelBudget(
   if (!isHost(room, actorUserId)) throw new Error("无房主权限");
   room.modelBudget.maxTurns = maxTurns;
   room.modelBudget.maxTokens = maxTokens;
-  const consumedTokens = room.modelBudget.inputTokens + room.modelBudget.outputTokens;
-  if (room.automationBlock?.message === "房间模型调用预算已耗尽"
+  room.modelBudget.maxOutputTokensPerTurn = maxOutputTokensPerTurn;
+  const consumedTokens = chargedModelTokens(room);
+  if (room.automationBlock?.message && ["房间模型调用预算已耗尽", "房间 Token 硬上限不足以安全发起下一次调用"].includes(room.automationBlock.message)
     && room.modelBudget.turnsStarted < maxTurns
     && consumedTokens < maxTokens) {
     room.automationBlock = null;
@@ -765,7 +1151,10 @@ function matchSummary(archive: MatchArchive, actorUserId?: string | null): Match
     endedAt: archive.endedAt,
     winner: archive.winner,
     winningReason: archive.winningReason,
-    day: archive.day,
+    gameKind: archive.gameKind,
+    winningSeatIds: archive.winningSeatIds ? [...archive.winningSeatIds] : undefined,
+    generic: archive.generic ? structuredClone(archive.generic) : undefined,
+    day: matchDisplayDay(archive),
     replayVerified: archive.replayVerified,
     actionCount: archive.actionCount,
     seats: structuredClone(archive.seats),
@@ -807,7 +1196,10 @@ export async function getMatchReplay(id: string, actorUserId?: string | null): P
     endedAt: archive.endedAt,
     winner: archive.winner,
     winningReason: archive.winningReason,
-    day: archive.day,
+    gameKind: archive.gameKind,
+    winningSeatIds: archive.winningSeatIds,
+    generic: archive.generic,
+    day: matchDisplayDay(archive),
     seed: archive.seed,
     replayVerified: archive.replayVerified,
     actionCount: archive.actionCount,

@@ -8,7 +8,7 @@ interface ModelDetail {
   profileId: string; provider: string; model: string; games: number; wins: number; draws: number; losses: number; winRate: number;
   calls: number; inputTokens: number; outputTokens: number; averageLatencyMs: number;
   roles: Array<{ role: string; games: number; wins: number; draws: number; losses: number }>;
-  recentMatches: Array<{ id: string; name: string; endedAt: string; winner: "good" | "wolves" | "draw"; day: number; seats: Array<{ profileId?: string; result: "win" | "loss" | "draw"; role: string }> }>;
+  recentMatches: Array<{ id: string; name: string; endedAt: string; winner: "good" | "wolves" | "players" | "draw"; gameKind?: string; day: number; generic?: { finalRound: number }; seats: Array<{ profileId?: string; result: "win" | "loss" | "draw"; role: string }> }>;
 }
 
 const roleNames: Record<string, string> = { wolf: "狼人", villager: "村民", seer: "预言家", witch: "女巫", hunter: "猎人", fool: "白痴" };
@@ -43,7 +43,8 @@ export function ModelProfileClient({ profileId }: { profileId: string }) {
       <div className="history-section-heading"><div><Clock3 size={19} /><div><h2>近期对局</h2><span>最多显示最近 10 场公开验证对局</span></div></div></div>
       <div className="profile-match-list">{profile.recentMatches.map((match) => {
         const seat = match.seats.find((item) => item.profileId === profile.profileId);
-        return <Link href={`/replays/${match.id}`} key={match.id}><span className={`winner-mark ${seat?.result === "win" ? "good" : seat?.result === "loss" ? "wolves" : "draw"}`}>{seat?.result === "win" ? "胜" : seat?.result === "loss" ? "负" : "平"}</span><div><strong>{match.name}</strong><small>{match.id} · 第 {match.day} 天 · {seat ? roleNames[seat.role] : "未知身份"}</small></div><time>{new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit" }).format(new Date(match.endedAt))}</time><ArrowRight size={15} /></Link>;
+        const isGeneric = Boolean(match.gameKind && match.gameKind !== "werewolf");
+        return <Link href={`/replays/${match.id}`} key={match.id}><span className={`winner-mark ${seat?.result === "win" ? "good" : seat?.result === "loss" ? "wolves" : "draw"}`}>{seat?.result === "win" ? "胜" : seat?.result === "loss" ? "负" : "平"}</span><div><strong>{match.name}</strong><small>{match.id} · 第 {match.generic?.finalRound ?? match.day} {isGeneric ? "轮" : "天"} · {isGeneric ? "玩家" : seat ? roleNames[seat.role] : "未知身份"}</small></div><time>{new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit" }).format(new Date(match.endedAt))}</time><ArrowRight size={15} /></Link>;
       })}</div>
     </section>
   </div>;

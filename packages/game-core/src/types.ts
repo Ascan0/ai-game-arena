@@ -1,6 +1,41 @@
 export type Role = "wolf" | "villager" | "seer" | "witch" | "hunter" | "fool";
 export type Faction = "wolves" | "good";
 export type ControllerType = "human" | "bot" | "llm";
+export type GameKind = "werewolf" | "market" | "go" | "xiangqi" | "strategy";
+
+export type GenericGameCategory =
+  | "economic-market"
+  | "board-strategy"
+  | "negotiation"
+  | "auction-resource"
+  | "card-strategy"
+  | "custom";
+export type GenericTurnMode = "turn-based" | "simultaneous" | "round-based";
+export type GenericRefereeAdapter = "market-v1" | "go-v1" | "xiangqi-v1" | "strategy-v1";
+
+export interface GenericRuleBlueprint {
+  adapter: GenericRefereeAdapter;
+  turnMode: GenericTurnMode;
+  setup: string;
+  turnStructure: string[];
+  publicState: string[];
+  privateState: string[];
+  legalActions: string[];
+  victoryConditions: string[];
+  tieBreakers: string[];
+  limits: {
+    maxRounds: number;
+    maxActionsPerTurn: number;
+    actionTimeoutSeconds: number;
+  };
+}
+
+export interface GenericPromptSettings {
+  publicSummary: string;
+  agentObjective: string;
+  observationGuidance: string;
+  decisionGuidance: string;
+}
 
 export type GamePhase =
   | "lobby"
@@ -18,10 +53,11 @@ export type GamePhase =
   | "day_pk_vote"
   | "hunter_shot"
   | "badge_transfer"
+  | "generic_turn"
   | "ended";
 
 export type DeathCause = "wolf" | "poison" | "exile" | "hunter" | "self_destruct";
-export type Winner = "good" | "wolves" | "draw";
+export type Winner = "good" | "wolves" | "players" | "draw";
 
 export interface ModelProfile {
   provider: string;
@@ -91,6 +127,17 @@ export interface GameRules {
   wolfTieMeansNoKill: boolean;
   exileTieMeansNoExile: boolean;
   allowWolfSelfDestruct: boolean;
+  prompts?: RulePromptSettings;
+}
+
+export interface RulePromptSettings {
+  publicSummary: string;
+  agentObjective: string;
+  speaking: string;
+  voting: string;
+  wolf: string;
+  seer: string;
+  witch: string;
 }
 
 export interface GameState {
@@ -121,6 +168,72 @@ export interface GameState {
   afterLastWords: "day_speech" | "night";
   winner: Winner | null;
   winningReason: string | null;
+  gameKind?: GameKind;
+  generic?: GenericRuntimeState;
+}
+
+export interface MarketPlayerState {
+  seatId: number;
+  cash: number;
+  inventory: number;
+}
+
+export interface MarketAdapterState {
+  adapter: "market-v1";
+  price: number;
+  players: MarketPlayerState[];
+}
+
+export interface GoAdapterState {
+  adapter: "go-v1";
+  size: 9;
+  board: number[];
+  consecutivePasses: number;
+  previousBoardHash: string | null;
+  captures: Record<number, number>;
+  komi: number;
+}
+
+export interface XiangqiAdapterState {
+  adapter: "xiangqi-v1";
+  width: 9;
+  height: 10;
+  board: Array<string | null>;
+}
+
+export interface StrategyAdapterState {
+  adapter: "strategy-v1";
+  scores: Record<number, number>;
+  resources: Record<number, number>;
+}
+
+export type GenericAdapterState = MarketAdapterState | GoAdapterState | XiangqiAdapterState | StrategyAdapterState;
+
+export interface GenericPendingAction {
+  seatId: number;
+  actionId: string;
+  sequence: number;
+}
+
+export interface GenericRuntimeState {
+  category: GenericGameCategory;
+  blueprint: GenericRuleBlueprint;
+  prompts: GenericPromptSettings;
+  round: number;
+  turnSeatId: number;
+  actionsTaken: number;
+  /** Index into blueprint.turnStructure. Used by round-based games. */
+  stageIndex: number;
+  /** Increments only when the logical turn/phase changes, not for each submission. */
+  turnSerial: number;
+  /** Per-seat actions already submitted in the current logical turn. */
+  turnActionCounts: Record<number, number>;
+  /** Seats that have finished the current simultaneous phase. */
+  completedSeatIds: number[];
+  /** Hidden until a simultaneous phase is resolved. */
+  pendingGenericActions: GenericPendingAction[];
+  winnerSeatIds: number[];
+  adapterState: GenericAdapterState;
 }
 
 export type GameAction =
@@ -137,17 +250,21 @@ export type GameAction =
   | { type: "speak"; seatId: number; text: string; selfDestruct?: boolean }
   | { type: "vote"; seatId: number; targetId: number | null }
   | { type: "hunter_shoot"; seatId: number; targetId: number | null }
-  | { type: "badge_transfer"; seatId: number; targetId: number | null };
+  | { type: "badge_transfer"; seatId: number; targetId: number | null }
+  | { type: "generic_action"; seatId: number; actionId: string }
+  /** Internal, replayable action. It is deliberately not accepted by the public action API. */
+  | { type: "generic_timeout"; seatId: number };
 
 export type ActionType = GameAction["type"];
 
 export interface ActionRequest {
   seatId: number;
-  type: ActionType;
+  type: Exclude<ActionType, "generic_timeout">;
   allowedTargets: number[];
   canPass: boolean;
   channel: "public" | "private" | "wolves";
   prompt: string;
+  allowedActions?: Array<{ id: string; label: string; detail?: string }>;
 }
 
 export interface CreateGameSeat {
@@ -162,6 +279,7 @@ export interface CreateGameInput {
   seed?: string;
   seats: CreateGameSeat[];
   rules?: Partial<GameRules>;
+  roles?: Role[];
 }
 
 export interface SeatView {
@@ -191,4 +309,26 @@ export interface GameView {
   winner: Winner | null;
   winningReason: string | null;
   rules: GameRules;
+  gameKind?: GameKind;
+  generic?: GenericGameView;
+}
+
+export interface GenericGameView {
+  category: GenericGameCategory;
+  adapter: GenericRefereeAdapter;
+  round: number;
+  maxRounds: number;
+  turnSeatId: number;
+  turnMode: GenericTurnMode;
+  stageIndex: number;
+  stage: string;
+  stageCount: number;
+  turnSerial: number;
+  actionsRemaining: number;
+  waitingForSeatIds: number[];
+  winnerSeatIds: number[];
+  publicState: Record<string, string | number | boolean | null | Array<string | number | null>>;
+  privateState: Record<string, string | number | boolean | null>;
+  blueprint: GenericRuleBlueprint;
+  prompts: GenericPromptSettings;
 }

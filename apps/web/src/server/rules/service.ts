@@ -2,12 +2,17 @@ import "server-only";
 import { randomBytes } from "node:crypto";
 import {
   compileRulePack,
+  inspectGenericRulePack,
+  isGenericRulePack,
+  normalizeGenericRulePackConfig,
+  normalizeRulePackConfig,
   simulateRulePack,
   validateRulePack,
-  type GameRules,
+  type CompiledRulePack,
+  type GenericRulePackConfig,
+  type RulePackConfig,
   type RuleSimulationReport,
   type RuleValidationReport,
-  type WerewolfRulePackConfig,
 } from "@ai-arena/game-core";
 import { getRulePackageRepository } from "./repository";
 import type {
@@ -34,7 +39,35 @@ function cleanDescription(value = ""): string {
   return description;
 }
 
+function normalizeConfig(config: RulePackConfig): RulePackConfig {
+  return isGenericRulePack(config) ? normalizeGenericRulePackConfig(config) : normalizeRulePackConfig(config);
+}
+
+function inspectConfig(config: RulePackConfig): {
+  validation: RuleValidationReport;
+  simulation: RuleSimulationReport;
+} {
+  if (isGenericRulePack(config)) return inspectGenericRulePack(config);
+  const normalized = normalizeRulePackConfig(config);
+  const validation = validateRulePack(normalized);
+  return { validation, simulation: validation.valid ? simulateRulePack(normalized, 8) : {
+    mode: "engine",
+    executable: true,
+    runs: 0,
+    completed: 0,
+    failed: 1,
+    maxActions: 3_000,
+    winners: { good: 0, wolves: 0, players: 0, draw: 0 },
+  } };
+}
+
 function response(record: RulePackageRecord, version: RulePackageVersion, actorUserId?: string | null): RulePackageResponse {
+  const config = normalizeConfig(version.config);
+  const simulation = {
+    ...structuredClone(version.simulation),
+    mode: version.simulation.mode ?? "engine",
+    executable: version.simulation.executable ?? true,
+  };
   return {
     id: record.id,
     name: record.name,
@@ -43,33 +76,33 @@ function response(record: RulePackageRecord, version: RulePackageVersion, actorU
     visibility: record.visibility,
     latestVersion: record.latestVersion,
     publishedVersion: record.publishedVersion,
+    publishedAt: record.publishedAt ?? null,
     version: version.version,
-    config: structuredClone(version.config),
+    config,
     validation: structuredClone(version.validation),
-    simulation: structuredClone(version.simulation),
+    simulation,
     owned: Boolean(actorUserId && actorUserId === record.ownerUserId),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
 }
 
-export function inspectRuleConfig(config: WerewolfRulePackConfig): {
+export function inspectRuleConfig(config: RulePackConfig): {
   validation: RuleValidationReport;
   simulation: RuleSimulationReport | null;
 } {
-  const validation = validateRulePack(config);
-  return {
-    validation,
-    simulation: validation.valid ? simulateRulePack(config, 8) : null,
-  };
+  const inspected = inspectConfig(config);
+  return { validation: inspected.validation, simulation: inspected.validation.valid ? inspected.simulation : null };
 }
 
 export async function saveRuleDraft(options: SaveRuleDraftOptions, actorUserId: string): Promise<RulePackageResponse> {
   const repository = getRulePackageRepository();
-  const validation = validateRulePack(options.config);
+  options = { ...options, config: normalizeConfig(options.config) };
+  const inspected = inspectConfig(options.config);
+  const validation = inspected.validation;
   if (!validation.valid) throw new Error("规则包未通过静态校验");
-  const simulation = simulateRulePack(options.config, 8);
-  if (simulation.failed > 0 || simulation.completed !== simulation.runs) throw new Error("规则沙盒仿真未通过");
+  const simulation = inspected.simulation;
+  if (simulation.executable && (simulation.failed > 0 || simulation.completed !== simulation.runs)) throw new Error("规则沙盒仿真未通过");
   const now = new Date().toISOString();
   const name = cleanName(options.name);
   const description = cleanDescription(options.description);
@@ -85,6 +118,8 @@ export async function saveRuleDraft(options: SaveRuleDraftOptions, actorUserId: 
       visibility: "private",
       latestVersion: 1,
       publishedVersion: null,
+      publishedAt: null,
+      playerCount: options.config.playerCount,
       createdAt: now,
       updatedAt: now,
     };
@@ -111,6 +146,7 @@ export async function saveRuleDraft(options: SaveRuleDraftOptions, actorUserId: 
     name,
     description,
     latestVersion: nextVersionNumber,
+    playerCount: options.config.playerCount,
     updatedAt: now,
   };
   const version: RulePackageVersion = {
@@ -165,6 +201,7 @@ export async function publishRulePackage(id: string, actorUserId: string, versio
     ...current,
     visibility: "public",
     publishedVersion: versionNumber,
+    publishedAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
   await repository.publish(record, current.latestVersion);
@@ -174,10 +211,20 @@ export async function publishRulePackage(id: string, actorUserId: string, versio
 export async function resolveRulePackageForRoom(
   actorUserId: string,
   reference: { id: string; version: number },
-): Promise<{ reference: RulePackageReference; rules: GameRules }> {
+): Promise<
+  | ({ reference: RulePackageReference; kind: "werewolf" } & CompiledRulePack)
+  | { reference: RulePackageReference; kind: "generic"; playerCount: number; config: GenericRulePackConfig }
+> {
   const found = await getRulePackage(reference.id, actorUserId, reference.version);
+  const packageReference = { id: found.id, version: found.version, base: found.base, name: found.name };
+  if (isGenericRulePack(found.config)) {
+    if (found.config.engineStatus !== "ready") throw new Error("该玩法尚未接入可执行的裁判适配器");
+    return { reference: packageReference, kind: "generic", playerCount: found.config.playerCount, config: found.config };
+  }
+  const compiled = compileRulePack(found.config);
   return {
-    reference: { id: found.id, version: found.version, base: found.base, name: found.name },
-    rules: compileRulePack(found.config),
+    reference: packageReference,
+    kind: "werewolf",
+    ...compiled,
   };
 }

@@ -1,6 +1,5 @@
 import "server-only";
-import { createHash } from "node:crypto";
-import { RateLimitError } from "../security";
+import { RateLimitError, requestClientRateKey } from "../security";
 
 export type RoomChange =
   | { kind: "changed"; revision: number }
@@ -55,9 +54,7 @@ export function subscribeToRoom(roomId: string, listener: RoomChangeListener): (
 
 export function streamActorKey(request: Request, userId?: string | null): string {
   if (userId) return `user:${userId}`;
-  const forwarded = request.headers.get("x-forwarded-for")?.split(",", 1)[0]?.trim().slice(0, 80) ?? "unknown";
-  const userAgent = request.headers.get("user-agent")?.slice(0, 160) ?? "unknown";
-  return `guest:${createHash("sha256").update(`${forwarded}\n${userAgent}`).digest("hex").slice(0, 24)}`;
+  return `guest:${requestClientRateKey(request).slice(0, 24)}`;
 }
 
 export function acquireRoomStream(roomId: string, actorKey: string): () => void {

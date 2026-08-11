@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 
-import { decryptApiKey, encryptApiKey } from "./model-credentials";
+import { decryptApiKey, decryptSeriesApiKey, encryptApiKey, encryptSeriesApiKey } from "./model-credentials";
 
 describe("per-seat model credential encryption", () => {
   beforeEach(() => {
@@ -18,5 +18,14 @@ describe("per-seat model credential encryption", () => {
     expect(decryptApiKey(encrypted, "ROOM1234", 5)).toBe(plain);
     expect(() => decryptApiKey(encrypted, "ROOM1234", 6)).toThrow();
     expect(() => decryptApiKey(encrypted, "OTHER", 5)).toThrow();
+  });
+
+  it("uses a separate series-and-entrant AAD namespace", () => {
+    const plain = "series-secret-never-persisted";
+    const encrypted = encryptSeriesApiKey(plain, "SER123456789ABC", "A03");
+    expect(JSON.stringify(encrypted)).not.toContain(plain);
+    expect(decryptSeriesApiKey(encrypted, "SER123456789ABC", "A03")).toBe(plain);
+    expect(() => decryptSeriesApiKey(encrypted, "SER123456789ABC", "A04")).toThrow();
+    expect(() => decryptApiKey(encrypted, "SER123456789ABC", 3)).toThrow();
   });
 });

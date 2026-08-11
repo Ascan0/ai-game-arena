@@ -1,0 +1,53 @@
+groups:
+  - name: ai-game-arena
+    rules:
+      - alert: AiArenaTargetDown
+        expr: up{job="ai-game-arena"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: AI 博弈场指标端点不可达
+          runbook: docs/26-监控告警与事故响应.md#目标不可达
+
+      - alert: AiArenaNotReady
+        expr: ai_arena_ready == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: AI 博弈场未通过就绪检查
+          runbook: docs/26-监控告警与事故响应.md#服务未就绪
+
+      - alert: AiArenaQueueBacklog
+        expr: ai_arena_model_turn_queue_depth > 20
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: 模型任务队列持续积压
+          runbook: docs/26-监控告警与事故响应.md#任务队列积压
+
+      - alert: AiArenaWorkerLoopErrors
+        expr: increase(ai_arena_worker_events_total{event="loop_error"}[10m]) > 2
+        labels: { severity: warning }
+        annotations:
+          summary: Worker 循环错误增加
+          runbook: docs/26-监控告警与事故响应.md#worker-错误
+
+      - alert: AiArenaProviderFailureRatio
+        expr: >-
+          sum(increase(ai_arena_model_turns_total{outcome="provider_error"}[15m]))
+          /
+          clamp_min(sum(increase(ai_arena_model_turns_total[15m])), 1)
+          > 0.2
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: 模型服务商失败比例超过 20%
+          runbook: docs/26-监控告警与事故响应.md#模型服务商失败
+
+      - alert: AiArenaMemoryPressure
+        expr: ai_arena_process_resident_memory_bytes > 850000000
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: Web 进程内存接近容器上限
+          runbook: docs/26-监控告警与事故响应.md#内存压力

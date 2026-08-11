@@ -1,7 +1,7 @@
 import "server-only";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import postgres from "postgres";
+import { getPostgresClient } from "../postgres";
 import type { RulePackageRecord, RulePackageRepository, RulePackageVersion } from "./types";
 
 interface RuleFileSnapshot {
@@ -18,6 +18,8 @@ class MemoryRulePackageRepository implements RulePackageRepository {
   readonly kind = "memory" as const;
   private readonly packages = new Map<string, RulePackageRecord>();
   private readonly versions = new Map<string, RulePackageVersion>();
+
+  async healthCheck(): Promise<void> {}
 
   private versionKey(id: string, version: number): string {
     return `${id}:${version}`;
@@ -70,6 +72,15 @@ class MemoryRulePackageRepository implements RulePackageRepository {
     if (!current) throw new Error("规则包不存在");
     if (current.latestVersion !== expectedLatestVersion) throw new Error("RULE_VERSION_CONFLICT");
     this.packages.set(record.id, clone(record));
+  }
+
+  async deleteByOwner(ownerUserId: string): Promise<number> {
+    const ids = [...this.packages.values()].filter((record) => record.ownerUserId === ownerUserId).map((record) => record.id);
+    for (const id of ids) {
+      this.packages.delete(id);
+      for (const key of this.versions.keys()) if (key.startsWith(`${id}:`)) this.versions.delete(key);
+    }
+    return ids.length;
   }
 
   dump(): RuleFileSnapshot {
@@ -130,6 +141,8 @@ class FileRulePackageRepository implements RulePackageRepository {
     return operation();
   }
 
+  async healthCheck(): Promise<void> { await this.ready; await this.mutations; }
+
   create(record: RulePackageRecord, version: RulePackageVersion): Promise<void> { return this.mutate(() => this.memory.create(record, version)); }
   append(record: RulePackageRecord, version: RulePackageVersion, expectedLatestVersion: number): Promise<void> { return this.mutate(() => this.memory.append(record, version, expectedLatestVersion)); }
   get(id: string): Promise<RulePackageRecord | null> { return this.read(() => this.memory.get(id)); }
@@ -137,6 +150,7 @@ class FileRulePackageRepository implements RulePackageRepository {
   listByOwner(ownerUserId: string, limit: number): Promise<RulePackageRecord[]> { return this.read(() => this.memory.listByOwner(ownerUserId, limit)); }
   listPublic(limit: number): Promise<RulePackageRecord[]> { return this.read(() => this.memory.listPublic(limit)); }
   publish(record: RulePackageRecord, expectedLatestVersion: number): Promise<void> { return this.mutate(() => this.memory.publish(record, expectedLatestVersion)); }
+  deleteByOwner(ownerUserId: string): Promise<number> { return this.mutate(() => this.memory.deleteByOwner(ownerUserId)); }
 }
 
 class PostgresRulePackageRepository implements RulePackageRepository {
@@ -145,42 +159,27 @@ class PostgresRulePackageRepository implements RulePackageRepository {
   private readonly sql;
 
   constructor(url: string) {
-    this.sql = postgres(url, { max: 5, idle_timeout: 20, connect_timeout: 10 });
+    this.sql = getPostgresClient(url);
   }
 
   private async initialize(): Promise<void> {
     if (this.initialized) return;
-    await this.sql`
-      create table if not exists rule_packages (
-        id text primary key,
-        owner_user_id text not null,
-        visibility text not null check (visibility in ('private', 'public')),
-        latest_version integer not null,
-        published_version integer,
-        updated_at timestamptz not null,
-        payload jsonb not null
-      )
-    `;
-    await this.sql`create index if not exists rule_packages_owner_idx on rule_packages (owner_user_id, updated_at desc, id desc)`;
-    await this.sql`create index if not exists rule_packages_public_idx on rule_packages (updated_at desc, id desc) where visibility = 'public' and published_version is not null`;
-    await this.sql`
-      create table if not exists rule_package_versions (
-        package_id text not null references rule_packages(id) on delete cascade,
-        version integer not null,
-        payload jsonb not null,
-        created_at timestamptz not null,
-        primary key (package_id, version)
-      )
-    `;
+    await this.sql`select 1 from rule_packages limit 0`;
+    await this.sql`select 1 from rule_package_versions limit 0`;
     this.initialized = true;
+  }
+
+  async healthCheck(): Promise<void> {
+    await this.initialize();
+    await this.sql`select 1`;
   }
 
   async create(record: RulePackageRecord, version: RulePackageVersion): Promise<void> {
     await this.initialize();
     await this.sql.begin(async (transaction) => {
       await transaction`
-        insert into rule_packages (id, owner_user_id, visibility, latest_version, published_version, updated_at, payload)
-        values (${record.id}, ${record.ownerUserId}, ${record.visibility}, ${record.latestVersion}, ${record.publishedVersion}, ${record.updatedAt}, ${transaction.json(record as never)})
+        insert into rule_packages (id, owner_user_id, visibility, latest_version, published_version, published_at, player_count, updated_at, payload)
+        values (${record.id}, ${record.ownerUserId}, ${record.visibility}, ${record.latestVersion}, ${record.publishedVersion}, ${record.publishedAt}, ${record.playerCount}, ${record.updatedAt}, ${transaction.json(record as never)})
       `;
       await transaction`
         insert into rule_package_versions (package_id, version, payload, created_at)
@@ -195,6 +194,7 @@ class PostgresRulePackageRepository implements RulePackageRepository {
       const updated = await transaction`
         update rule_packages
         set visibility = ${record.visibility}, latest_version = ${record.latestVersion}, published_version = ${record.publishedVersion},
+            published_at = ${record.publishedAt}, player_count = ${record.playerCount},
             updated_at = ${record.updatedAt}, payload = ${transaction.json(record as never)}
         where id = ${record.id} and latest_version = ${expectedLatestVersion}
         returning id
@@ -234,7 +234,7 @@ class PostgresRulePackageRepository implements RulePackageRepository {
     const rows = await this.sql<{ payload: RulePackageRecord }[]>`
       select payload from rule_packages
       where visibility = 'public' and published_version is not null
-      order by updated_at desc, id desc limit ${limit}
+      order by published_at desc nulls last, updated_at desc, id desc limit ${limit}
     `;
     return rows.map((row) => row.payload);
   }
@@ -243,11 +243,18 @@ class PostgresRulePackageRepository implements RulePackageRepository {
     await this.initialize();
     const rows = await this.sql`
       update rule_packages
-      set visibility = ${record.visibility}, published_version = ${record.publishedVersion}, updated_at = ${record.updatedAt}, payload = ${this.sql.json(record as never)}
+      set visibility = ${record.visibility}, published_version = ${record.publishedVersion}, published_at = ${record.publishedAt},
+          player_count = ${record.playerCount}, updated_at = ${record.updatedAt}, payload = ${this.sql.json(record as never)}
       where id = ${record.id} and latest_version = ${expectedLatestVersion}
       returning id
     `;
     if (rows.length !== 1) throw new Error("RULE_VERSION_CONFLICT");
+  }
+
+  async deleteByOwner(ownerUserId: string): Promise<number> {
+    await this.initialize();
+    const rows = await this.sql`delete from rule_packages where owner_user_id = ${ownerUserId} returning id`;
+    return rows.length;
   }
 }
 
@@ -271,6 +278,10 @@ export function createMemoryRulePackageRepository(): RulePackageRepository {
 
 export function createFileRulePackageRepository(path: string): RulePackageRepository {
   return new FileRulePackageRepository(path);
+}
+
+export function createPostgresRulePackageRepository(url: string): RulePackageRepository {
+  return new PostgresRulePackageRepository(url);
 }
 
 export function setRulePackageRepositoryForTests(repository: RulePackageRepository | undefined): void {

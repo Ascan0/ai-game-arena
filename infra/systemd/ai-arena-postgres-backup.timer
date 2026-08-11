@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily AI Game Arena PostgreSQL backup
+
+[Timer]
+OnCalendar=*-*-* 03:20:00
+RandomizedDelaySec=900
+Persistent=true
+Unit=ai-arena-postgres-backup.service
+
+[Install]
+WantedBy=timers.target

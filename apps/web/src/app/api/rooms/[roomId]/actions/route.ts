@@ -5,7 +5,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { mutationSession } from "@/server/auth/http";
 
-const target = z.number().int().min(1).max(12).nullable();
+const target = z.number().int().min(1).max(32).nullable();
 const actionSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("wolf_vote"), seatId: z.number().int(), targetId: target }),
   z.object({ type: z.literal("seer_check"), seatId: z.number().int(), targetId: target }),
@@ -16,6 +16,7 @@ const actionSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("vote"), seatId: z.number().int(), targetId: target }),
   z.object({ type: z.literal("hunter_shoot"), seatId: z.number().int(), targetId: target }),
   z.object({ type: z.literal("badge_transfer"), seatId: z.number().int(), targetId: target }),
+  z.object({ type: z.literal("generic_action"), seatId: z.number().int(), actionId: z.string().trim().min(1).max(120) }),
 ]);
 const bodySchema = z.object({
   action: actionSchema,

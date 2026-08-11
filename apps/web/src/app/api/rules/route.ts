@@ -1,4 +1,4 @@
-import { optionalAuth, mutationSession, sessionJson } from "@/server/auth/http";
+import { assertVerifiedAccount, optionalAuth, mutationSession, sessionJson } from "@/server/auth/http";
 import { apiError, readJsonBody } from "@/server/http";
 import { listRulePackages, saveRuleDraft } from "@/server/rules/service";
 import { saveRuleDraftSchema } from "@/server/rules/schema";
@@ -19,7 +19,8 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const session = await mutationSession(request, { scope: "rule:save", limit: 12, windowMs: 60_000, allowCreate: true });
+    const session = await mutationSession(request, { scope: "rule:save", limit: 12, windowMs: 60_000 });
+    assertVerifiedAccount(session.auth);
     const input = saveRuleDraftSchema.parse(await readJsonBody(request, 12_288));
     return sessionJson(await saveRuleDraft(input, session.auth.userId), session, { status: input.id ? 200 : 201 });
   } catch (error) {

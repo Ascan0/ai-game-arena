@@ -2,8 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 
-import { applyAction, chooseBotAction, createGame, getActionRequests, startGame, type GameAction } from "@ai-arena/game-core";
-import { buildMatchArchive } from "./archive";
+import { applyAction, chooseBotAction, createGame, createGenericGame, genericRulePackConfig, getActionRequests, startGame, type GameAction } from "@ai-arena/game-core";
+import { buildMatchArchive, matchDisplayDay } from "./archive";
 import { createMemoryRoomRepository, setRoomRepositoryForTests } from "./repository";
 import { getMatchReplay, listMatchHistory, listModelProfiles } from "./service";
 import type { MatchArchive, RoomRecord } from "./types";
@@ -102,6 +102,57 @@ describe("sanitized match archives and model statistics", () => {
     const profiles = await listModelProfiles();
     expect(profiles).toHaveLength(1);
     expect(profiles[0]).toMatchObject({ provider: "test-provider", model: "reasoner-v1", games: 1, calls: 1 });
+  });
+
+  it("stores generic referee metadata and keeps legacy terminal rounds inside the match boundary", () => {
+    const config = genericRulePackConfig("negotiation", 2);
+    config.blueprint.limits.maxRounds = 2;
+    const initial = createGenericGame({
+      id: "GENERIC1",
+      seed: "generic-archive",
+      config,
+      seats: [
+        { id: 1, name: "甲", controller: "bot" },
+        { id: 2, name: "乙", controller: "bot" },
+      ],
+    });
+    let game = startGame(initial);
+    const actions: GameAction[] = [];
+    while (game.status === "playing") {
+      const request = getActionRequests(game)[0];
+      if (!request) throw new Error("generic fixture has no action");
+      const action = chooseBotAction(game, request);
+      actions.push(action);
+      game = applyAction(game, action);
+    }
+    const now = new Date().toISOString();
+    const room: RoomRecord = {
+      id: "GENERIC1",
+      revision: 0,
+      name: "通用档案测试",
+      isPublic: true,
+      hostUserId: "host-user",
+      hostTokenHash: "",
+      access: [],
+      game,
+      modelCredentials: [],
+      modelRuns: [],
+      modelBudget: { maxTurns: 100, maxTokens: 100_000, turnsStarted: 0, inputTokens: 0, outputTokens: 0 },
+      agentMemories: [],
+      replayInitialGame: initial,
+      actionHistory: actions,
+      automationBlock: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const archive = buildMatchArchive(room)!;
+
+    expect(archive).toMatchObject({
+      gameKind: "strategy",
+      day: 2,
+      generic: { adapter: "strategy-v1", maxRounds: 2, finalRound: 2 },
+    });
+    expect(matchDisplayDay({ ...archive, generic: undefined, day: 3 })).toBe(2);
   });
 
   it("preserves archives during expiry cleanup but deletes them on an explicit room deletion", async () => {

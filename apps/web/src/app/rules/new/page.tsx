@@ -1,5 +1,6 @@
 import { RuleStudio } from "@/components/rule-studio";
 import { SiteHeader } from "@/components/site-header";
+import { PageFrame } from "@/components/ui/primitives";
 import { classicRulePackConfig, simulateRulePack, validateRulePack } from "@ai-arena/game-core";
 
 export const metadata = { title: "规则工坊" };
@@ -17,7 +18,7 @@ export default async function RuleStudioPage({
   };
   const version = Number(query.version);
   return (
-    <main className="rules-shell">
+    <PageFrame className="rules-shell">
       <SiteHeader />
       <RuleStudio
         initialConfig={initialConfig}
@@ -25,6 +26,6 @@ export default async function RuleStudioPage({
         initialRuleId={query.ruleId}
         initialVersion={Number.isInteger(version) && version > 0 ? version : undefined}
       />
-    </main>
+    </PageFrame>
   );
 }

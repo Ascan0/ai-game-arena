@@ -15,6 +15,7 @@ export interface AuthContext {
   kind: "guest" | "account";
   displayName: string;
   email?: string;
+  emailVerified: boolean;
   userCreatedAt: string;
   sessionId: string;
   sessionExpiresAt: string;
@@ -51,6 +52,7 @@ function toAuth(user: AuthUser, session: UserSession): AuthContext {
     kind: user.kind,
     displayName: user.displayName,
     ...(user.kind === "account" && user.emailNormalized ? { email: user.emailNormalized } : {}),
+    emailVerified: Boolean(user.emailVerifiedAt),
     userCreatedAt: user.createdAt,
     sessionId: session.id,
     sessionExpiresAt: session.expiresAt,
@@ -112,18 +114,6 @@ export async function ensureGuestSession(request: Request): Promise<EnsuredSessi
   };
   const created = createSession(user.id, request);
   await getAuthRepository().createGuest(user, created.session);
-  return { auth: toAuth(user, created.session), newToken: created.token };
-}
-
-export async function upgradeGuestSession(
-  request: Request,
-  current: EnsuredSession,
-  user: AuthUser,
-): Promise<EnsuredSession> {
-  const token = current.newToken ?? readCookie(request, SESSION_COOKIE);
-  if (!token || !TOKEN_PATTERN.test(token) || current.auth.userId !== user.id) throw new Error("未登录或会话已过期");
-  const created = createSession(user.id, request);
-  await getAuthRepository().upgradeGuestToAccount(user, hashSessionToken(token), created.session);
   return { auth: toAuth(user, created.session), newToken: created.token };
 }
 

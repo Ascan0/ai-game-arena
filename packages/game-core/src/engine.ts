@@ -1,4 +1,5 @@
 import { deterministicPick, seededShuffle } from "./random";
+import { applyGenericAction, getGenericActionRequests, startGenericGame } from "./generic-engine";
 import type {
   ActionRequest,
   CreateGameInput,
@@ -90,14 +91,15 @@ function createNight(): GameState["night"] {
 }
 
 export function createGame(input: CreateGameInput): GameState {
-  if (input.seats.length !== 12) {
-    throw new Error("经典预女猎白必须正好有 12 个席位");
-  }
+  if (input.seats.length < 6 || input.seats.length > 18) throw new Error("狼人杀玩法必须包含 6–18 个席位");
   const ids = new Set(input.seats.map((seat) => seat.id));
-  if (ids.size !== 12) throw new Error("席位 ID 必须唯一");
+  if (ids.size !== input.seats.length) throw new Error("席位 ID 必须唯一");
 
   const seed = input.seed ?? crypto.randomUUID();
-  const roles = seededShuffle(ROLE_DECK, `${seed}:roles`);
+  const roles = input.roles ? [...input.roles] : seededShuffle(ROLE_DECK, `${seed}:roles`);
+  if (roles.length !== input.seats.length) throw new Error("显式角色表必须与席位数量一致");
+  if (!input.roles && input.seats.length !== ROLE_DECK.length) throw new Error("非十二人牌局必须提供显式角色表");
+  if (!roles.includes("wolf") || roles.every((role) => role === "wolf")) throw new Error("显式角色表必须同时包含狼人和好人");
   const seats: Seat[] = input.seats
     .toSorted((a, b) => a.id - b.id)
     .map((seat, index) => ({
@@ -144,6 +146,7 @@ export function createGame(input: CreateGameInput): GameState {
 }
 
 export function startGame(state: GameState): GameState {
+  if (state.generic) return startGenericGame(state);
   if (state.status !== "lobby") throw new Error("游戏已经开始");
   const next = cloneState(state);
   next.status = "playing";
@@ -338,6 +341,7 @@ function requestForSeat(state: GameState, seatId: number): ActionRequest | null 
 }
 
 export function getActionRequests(state: GameState): ActionRequest[] {
+  if (state.generic) return getGenericActionRequests(state);
   if (state.status !== "playing") return [];
   const requests: ActionRequest[] = [];
   for (const seat of state.seats) {
@@ -669,8 +673,15 @@ function advanceSpeechQueue(state: GameState): void {
 }
 
 export function applyAction(state: GameState, action: GameAction): GameState {
+  if (state.generic) return applyGenericAction(state, action);
   if (state.status !== "playing") throw new Error("游戏未在进行中");
   validateAction(state, action);
+  if (
+    ["wolf_vote", "sheriff_nominate", "sheriff_vote", "vote"].includes(action.type)
+    && state.pendingActions[action.seatId]
+  ) {
+    throw new Error("本阶段动作已经提交，不能重复覆盖");
+  }
   const next = cloneState(state);
   next.version += 1;
 
@@ -821,6 +832,12 @@ export function applyAction(state: GameState, action: GameAction): GameState {
 }
 
 export function defaultActionForRequest(state: GameState, request: ActionRequest): GameAction {
+  if (request.type === "generic_action") {
+    const actions = request.allowedActions ?? [];
+    const selected = deterministicPick(actions, `${state.seed}:${state.version}:${request.seatId}:generic`);
+    if (!selected) throw new Error("当前没有可用的通用玩法动作");
+    return { type: "generic_action", seatId: request.seatId, actionId: selected.id };
+  }
   const pick = deterministicPick(request.allowedTargets, `${state.seed}:${state.version}:${request.seatId}:${request.type}`);
   switch (request.type) {
     case "wolf_vote":

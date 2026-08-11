@@ -8,6 +8,8 @@ export interface ModelTurnInput {
   strategy?: string;
   memory?: string;
   seatName: string;
+  /** Hard provider-side cap for each generation attempt. */
+  maxOutputTokens: number;
   signal?: AbortSignal;
 }
 
@@ -47,6 +49,7 @@ export interface ProviderAdapter {
     apiKey: string;
     baseUrl?: string;
     temperature?: number;
+    maxOutputTokens: number;
     system: string;
     prompt: string;
     signal?: AbortSignal;

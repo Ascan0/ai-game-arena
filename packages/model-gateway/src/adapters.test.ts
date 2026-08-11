@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { OpenAICompatibleAdapter } from "./adapters";
+import { checkedJson, MAX_PROVIDER_RESPONSE_BYTES, OpenAICompatibleAdapter } from "./adapters";
 
 describe("model provider adapter", () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -9,6 +9,7 @@ describe("model provider adapter", () => {
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
       expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${apiKey}`);
       expect(String(init?.body)).not.toContain(apiKey);
+      expect(JSON.parse(String(init?.body))).toMatchObject({ max_completion_tokens: 256 });
       return new Response(JSON.stringify({ choices: [{ message: { content: '{"type":"speak","text":"hello"}' } }] }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -22,6 +23,7 @@ describe("model provider adapter", () => {
       apiKey,
       system: "system",
       prompt: "visible game state",
+      maxOutputTokens: 256,
     });
 
     expect(response.text).toContain("speak");
@@ -32,7 +34,23 @@ describe("model provider adapter", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("upstream-secret-detail", { status: 401 })));
     const adapter = new OpenAICompatibleAdapter("openai", "https://api.openai.com/v1", true);
 
-    await expect(adapter.generate({ model: "test", apiKey: "secret", system: "s", prompt: "p" }))
+    await expect(adapter.generate({ model: "test", apiKey: "secret", system: "s", prompt: "p", maxOutputTokens: 256 }))
       .rejects.toThrow("模型服务返回 HTTP 401");
+  });
+
+  it("rejects provider bodies above the byte limit before JSON parsing", async () => {
+    const response = new Response("{}", { headers: { "Content-Length": String(MAX_PROVIDER_RESPONSE_BYTES + 1) } });
+    await expect(checkedJson(response)).rejects.toThrow("模型服务响应超过大小上限");
+  });
+
+  it("disables redirects on provider requests", async () => {
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      expect(init?.redirect).toBe("error");
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"type":"speak","text":"ok"}' } }] }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await new OpenAICompatibleAdapter("openai", "https://api.openai.com/v1", true).generate({
+      model: "test", apiKey: "secret", system: "s", prompt: "p", maxOutputTokens: 64,
+    });
   });
 });

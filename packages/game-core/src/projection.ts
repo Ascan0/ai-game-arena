@@ -1,4 +1,5 @@
 import { getActionRequests } from "./engine";
+import { projectGenericGame } from "./generic-engine";
 import type { GameEvent, GameState, GameView, Role } from "./types";
 
 const ROLE_NAMES: Record<Role, string> = {
@@ -27,6 +28,7 @@ function canSeeEvent(event: GameEvent, viewerSeatId: number | null, viewerRole: 
 }
 
 export function projectGame(state: GameState, viewerSeatId: number | null, omniscient = false): GameView {
+  if (state.generic) return projectGenericGame(state, viewerSeatId);
   const viewer = state.seats.find((seat) => seat.id === viewerSeatId) ?? null;
   const actionRequest = viewerSeatId
     ? (getActionRequests(state).find((request) => request.seatId === viewerSeatId) ?? null)

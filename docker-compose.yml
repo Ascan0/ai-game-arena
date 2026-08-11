@@ -4,7 +4,9 @@ services:
     environment:
       POSTGRES_DB: arena
       POSTGRES_USER: arena
-      POSTGRES_PASSWORD: arena
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - arena_postgres:/var/lib/postgresql/data
     healthcheck:
@@ -18,7 +20,12 @@ services:
     ports:
       - "3000:7860"
     environment:
-      DATABASE_URL: postgres://arena:arena@postgres:5432/arena
+      DATABASE_URL: postgres://arena_app:${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required}@postgres:5432/arena
+      POSTGRES_POOL_MAX: ${POSTGRES_POOL_MAX:-5}
+      MODEL_CREDENTIALS_KEY: ${MODEL_CREDENTIALS_KEY:?MODEL_CREDENTIALS_KEY is required}
+      OPS_METRICS_TOKEN: ${OPS_METRICS_TOKEN:-}
+      APP_ORIGIN: ${APP_ORIGIN:-http://localhost:3000}
+      SESSION_COOKIE_SECURE: "false"
       DEFAULT_LLM_PROVIDER: ${DEFAULT_LLM_PROVIDER:-openai}
       DEFAULT_LLM_MODEL: ${DEFAULT_LLM_MODEL:-gpt-4.1-mini}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -28,8 +35,25 @@ services:
       COMPATIBLE_API_KEY: ${COMPATIBLE_API_KEY:-}
       COMPATIBLE_BASE_URL: ${COMPATIBLE_BASE_URL:-}
     depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:7860/api/ready"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  migrate:
+    build: .
+    command: ["sh", "-c", "node scripts/migrate-postgres.mjs && node scripts/configure-app-role.mjs"]
+    environment:
+      DATABASE_MIGRATION_URL: postgres://arena:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/arena
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required}
+    depends_on:
       postgres:
         condition: service_healthy
+    restart: "no"
 
 volumes:
   arena_postgres:

@@ -13,6 +13,7 @@ export async function GET(request: Request) {
         kind: auth.kind,
         displayName: auth.displayName,
         email: auth.email,
+        emailVerified: auth.emailVerified,
         createdAt: auth.userCreatedAt,
       } : null,
     }, { headers: { "Cache-Control": "private, no-store" } });

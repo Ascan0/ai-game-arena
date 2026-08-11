@@ -3,8 +3,9 @@
 import { ArrowRight, Bot, CheckCircle2, History, LoaderCircle, ShieldCheck, UserRound } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { StatusNotice } from "@/components/ui/primitives";
 
-type Winner = "good" | "wolves" | "draw";
+type Winner = "good" | "wolves" | "players" | "draw";
 type MatchResult = "win" | "loss" | "draw";
 
 interface MatchSummary {
@@ -14,6 +15,8 @@ interface MatchSummary {
   endedAt: string;
   winner: Winner;
   winningReason: string;
+  gameKind?: string;
+  generic?: { maxRounds: number; finalRound: number };
   day: number;
   replayVerified: boolean;
   actionCount: number;
@@ -36,8 +39,8 @@ interface ModelStats {
   averageLatencyMs: number;
 }
 
-const winnerName = (winner: Winner) => winner === "good" ? "好人胜利" : winner === "wolves" ? "狼人胜利" : "平局";
-const winnerMark = (winner: Winner) => winner === "good" ? "好" : winner === "wolves" ? "狼" : "平";
+const winnerName = (winner: Winner) => winner === "good" ? "好人胜利" : winner === "wolves" ? "狼人胜利" : winner === "players" ? "玩家胜利" : "平局";
+const winnerMark = (winner: Winner) => winner === "good" ? "好" : winner === "wolves" ? "狼" : winner === "players" ? "胜" : "平";
 const resultName = (result: MatchResult) => result === "win" ? "胜" : result === "loss" ? "负" : "平";
 const shortNumber = (value: number) => new Intl.NumberFormat("zh-CN", { notation: value >= 10_000 ? "compact" : "standard", maximumFractionDigits: 1 }).format(value);
 
@@ -114,7 +117,7 @@ export function HistoryClient() {
             <button className={scope === "mine" ? "active" : ""} onClick={() => changeScope("mine")}><UserRound size={14} />我的对局</button>
           </div>
         </div>
-        {error && <p className="history-error" role="alert">{error}</p>}
+        {error && <StatusNotice className="history-error" tone="danger">{error}</StatusNotice>}
         {loading ? <div className="history-empty"><LoaderCircle className="spin" /><span>正在整理档案…</span></div> : matches.length === 0 ? (
           <div className="history-empty"><History /><strong>{scope === "mine" ? "还没有属于你的已结束对局" : "还没有可公开复盘的对局"}</strong><Link href="/rooms/new">创建一场牌局</Link></div>
         ) : (
@@ -122,11 +125,14 @@ export function HistoryClient() {
             <div className="archive-row archive-head" role="row"><span>结果</span><span>对局</span><span>阵容</span><span>结束时间</span><span>校验</span><span /></div>
             {matches.map((match) => {
               const llmCount = match.seats.filter((seat) => seat.controller === "llm").length;
+              const humanCount = match.seats.filter((seat) => seat.controller === "human").length;
+              const botCount = match.seats.length - llmCount - humanCount;
+              const isGeneric = Boolean(match.gameKind && match.gameKind !== "werewolf");
               const myResult = match.myResults[0];
               return <Link href={`/replays/${match.id}`} className="archive-row" role="row" key={match.id}>
                 <span className={`winner-mark ${match.winner}`} title={winnerName(match.winner)}>{myResult ? resultName(myResult.result) : winnerMark(match.winner)}</span>
-                <span><strong>{match.name}</strong><small>{match.id} · 第 {match.day} 天</small></span>
-                <span>{llmCount} 模型 / {12 - llmCount} 其他</span>
+                <span><strong>{match.name}</strong><small>{match.id} · 第 {match.generic?.finalRound ?? match.day} {isGeneric ? "轮" : "天"}</small></span>
+                <span>{humanCount} 人类 / {llmCount} 模型{botCount > 0 ? ` / ${botCount} Bot` : ""}</span>
                 <span>{new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date(match.endedAt))}</span>
                 <span>{match.replayVerified ? <><CheckCircle2 size={14} />已验证</> : "未通过"}</span>
                 <ArrowRight size={16} />

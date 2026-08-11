@@ -10,8 +10,8 @@ import {
 } from "./index";
 import type { CreateGameSeat, GameAction, GameState } from "./types";
 
-function seats(controller: CreateGameSeat["controller"] = "bot"): CreateGameSeat[] {
-  return Array.from({ length: 12 }, (_, index) => ({
+function seats(controller: CreateGameSeat["controller"] = "bot", count = 12): CreateGameSeat[] {
+  return Array.from({ length: count }, (_, index) => ({
     id: index + 1,
     name: `${(index + 1).toString().padStart(2, "0")}号玩家`,
     controller,
@@ -70,6 +70,14 @@ describe("classic 12-seat engine", () => {
     expect(finished.events.at(-1)?.type).toBe("result");
   });
 
+  it("runs a dynamic ten-seat deck without changing the fixed action protocol", () => {
+    const roles = ["wolf", "wolf", "wolf", "villager", "villager", "villager", "seer", "witch", "hunter", "fool"] as const;
+    const finished = advanceRuleBots(startGame(createGame({ seed: "ten-seat", seats: seats("bot", 10), roles: [...roles] })), 3_000);
+
+    expect(finished.seats).toHaveLength(10);
+    expect(finished.status).toBe("ended");
+  });
+
   it("stops automation when a human decision is required", () => {
     const mixedSeats = seats();
     mixedSeats[0] = { ...mixedSeats[0], controller: "human" };
@@ -105,5 +113,19 @@ describe("classic 12-seat engine", () => {
     }
     expect(day.events.some((event) => event.message.includes("按规则种子执行确定性裁定"))).toBe(true);
     expect(day.events.some((event) => event.message.includes("成为放逐最高票"))).toBe(true);
+  });
+
+  it("locks simultaneous classic actions after the first submission", () => {
+    const base = createGame({ seed: "locked-vote", seats: seats("human") });
+    let state = structuredClone(base);
+    state.status = "playing";
+    state.phase = "day_vote";
+    state.pendingActions = {};
+    state = applyAction(state, { type: "vote", seatId: 1, targetId: 2 });
+    const version = state.version;
+
+    expect(() => applyAction(state, { type: "vote", seatId: 1, targetId: 3 })).toThrow("本阶段动作已经提交");
+    expect(state.pendingActions[1]).toMatchObject({ targetId: 2 });
+    expect(state.version).toBe(version);
   });
 });

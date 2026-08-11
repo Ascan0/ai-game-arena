@@ -2,6 +2,31 @@ import { AnthropicAdapter, GeminiAdapter, OpenAICompatibleAdapter } from "./adap
 import { buildSystemPrompt, buildTurnPrompt, parseModelTurnOutput } from "./prompt";
 import type { ModelGateway, ModelTurnInput, ModelTurnResult, ProviderAdapter } from "./types";
 
+export interface ModelTurnBudgetEstimate {
+  inputTokenUpperBound: number;
+  outputTokenUpperBound: number;
+  totalTokenUpperBound: number;
+}
+
+function utf8Bytes(value: string): number {
+  return new TextEncoder().encode(value).byteLength;
+}
+
+/**
+ * A deliberately conservative reservation. Each BPE token covers at least one
+ * input byte, and the fixed allowance covers provider chat-message framing
+ * plus the bounded repair reason appended on the second attempt.
+ */
+export function estimateModelTurnBudget(input: Pick<ModelTurnInput, "view" | "request" | "seatName" | "strategy" | "memory" | "maxOutputTokens">): ModelTurnBudgetEstimate {
+  const system = buildSystemPrompt(input.view, input.request.seatId);
+  const prompt = buildTurnPrompt(input.view, input.request, input.seatName, input.strategy, input.memory);
+  const firstInput = utf8Bytes(system) + utf8Bytes(prompt) + 2_048;
+  const repairInput = firstInput + 512;
+  const inputTokenUpperBound = firstInput + repairInput;
+  const outputTokenUpperBound = input.maxOutputTokens * 2;
+  return { inputTokenUpperBound, outputTokenUpperBound, totalTokenUpperBound: inputTokenUpperBound + outputTokenUpperBound };
+}
+
 export class DefaultModelGateway implements ModelGateway {
   private readonly adapters: Map<string, ProviderAdapter>;
 
@@ -20,6 +45,7 @@ export class DefaultModelGateway implements ModelGateway {
       apiKey: input.credentials.apiKey,
       baseUrl: input.credentials.baseUrl,
       temperature: input.profile.temperature,
+      maxOutputTokens: input.maxOutputTokens,
       system,
       prompt,
       signal: input.signal,
@@ -34,6 +60,7 @@ export class DefaultModelGateway implements ModelGateway {
         apiKey: input.credentials.apiKey,
         baseUrl: input.credentials.baseUrl,
         temperature: 0,
+        maxOutputTokens: input.maxOutputTokens,
         system,
         prompt: `${prompt}\n\n上一次输出未通过裁判校验：${reason}。请重新返回唯一、合法的 JSON 对象。`,
         signal: input.signal,

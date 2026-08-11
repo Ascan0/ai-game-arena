@@ -11,15 +11,11 @@ export async function POST(request: Request) {
       windowMs: 60 * 60 * 1_000,
       allowCreate: true,
     });
-    const ensured = await registerAccount(request, current, input);
-    return sessionJson({
-      user: {
-        id: ensured.auth.userId,
-        kind: ensured.auth.kind,
-        displayName: ensured.auth.displayName,
-        email: ensured.auth.email,
-      },
-    }, ensured, { headers: { "Cache-Control": "private, no-store" } });
+    await registerAccount(request, current, input);
+    return sessionJson({ accepted: true }, current, {
+      status: 202,
+      headers: { "Cache-Control": "private, no-store" },
+    });
   } catch (error) {
     return apiError(error);
   }

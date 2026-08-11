@@ -1,0 +1,16 @@
+[Unit]
+Description=AI Game Arena encrypted PostgreSQL backup
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ai-arena
+Group=ai-arena
+WorkingDirectory=/opt/ai-game-arena
+ExecStart=/usr/bin/corepack pnpm backup:postgres
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ai-game-arena/backups /opt/ai-game-arena/.deploy

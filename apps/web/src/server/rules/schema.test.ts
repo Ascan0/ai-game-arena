@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classicRulePackConfig } from "@ai-arena/game-core";
+import { classicRulePackConfig, genericRulePackConfig } from "@ai-arena/game-core";
 import { ruleConfigSchema, saveRuleDraftSchema } from "./schema";
 
 describe("rule package input boundary", () => {
@@ -18,5 +18,10 @@ describe("rule package input boundary", () => {
     };
 
     expect(saveRuleDraftSchema.safeParse(malicious).success).toBe(false);
+  });
+
+  it("accepts a strict version-two cross-genre blueprint", () => {
+    const blueprint = genericRulePackConfig("board-strategy", 2);
+    expect(ruleConfigSchema.parse(blueprint)).toEqual(blueprint);
   });
 });

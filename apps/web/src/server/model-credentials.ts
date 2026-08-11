@@ -25,11 +25,15 @@ function additionalData(roomId: string, seatId: number): Buffer {
   return Buffer.from(`ai-game-arena:${roomId}:seat:${seatId}`, "utf8");
 }
 
-export function encryptApiKey(apiKey: string, roomId: string, seatId: number): EncryptedSecret {
+function seriesAdditionalData(seriesId: string, entrantId: string): Buffer {
+  return Buffer.from(`ai-game-arena:${seriesId}:entrant:${entrantId}`, "utf8");
+}
+
+function encryptSecret(value: string, additionalDataValue: Buffer): EncryptedSecret {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", encryptionKey(), iv);
-  cipher.setAAD(additionalData(roomId, seatId));
-  const ciphertext = Buffer.concat([cipher.update(apiKey, "utf8"), cipher.final()]);
+  cipher.setAAD(additionalDataValue);
+  const ciphertext = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
   return {
     version: 1,
     iv: iv.toString("base64url"),
@@ -38,13 +42,29 @@ export function encryptApiKey(apiKey: string, roomId: string, seatId: number): E
   };
 }
 
-export function decryptApiKey(secret: EncryptedSecret, roomId: string, seatId: number): string {
+function decryptSecret(secret: EncryptedSecret, additionalDataValue: Buffer): string {
   if (secret.version !== 1) throw new Error("不支持的模型凭据版本");
   const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), Buffer.from(secret.iv, "base64url"));
-  decipher.setAAD(additionalData(roomId, seatId));
+  decipher.setAAD(additionalDataValue);
   decipher.setAuthTag(Buffer.from(secret.authTag, "base64url"));
   return Buffer.concat([
     decipher.update(Buffer.from(secret.ciphertext, "base64url")),
     decipher.final(),
   ]).toString("utf8");
+}
+
+export function encryptApiKey(apiKey: string, roomId: string, seatId: number): EncryptedSecret {
+  return encryptSecret(apiKey, additionalData(roomId, seatId));
+}
+
+export function decryptApiKey(secret: EncryptedSecret, roomId: string, seatId: number): string {
+  return decryptSecret(secret, additionalData(roomId, seatId));
+}
+
+export function encryptSeriesApiKey(apiKey: string, seriesId: string, entrantId: string): EncryptedSecret {
+  return encryptSecret(apiKey, seriesAdditionalData(seriesId, entrantId));
+}
+
+export function decryptSeriesApiKey(secret: EncryptedSecret, seriesId: string, entrantId: string): string {
+  return decryptSecret(secret, seriesAdditionalData(seriesId, entrantId));
 }

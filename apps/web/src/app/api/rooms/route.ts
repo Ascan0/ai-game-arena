@@ -9,13 +9,13 @@ export const dynamic = "force-dynamic";
 const createRoomSchema = z.object({
   name: z.string().trim().min(1).max(50).default("经典狼人杀实验场"),
   hostName: z.string().trim().min(1).max(24).default("房主"),
-  humanCount: z.number().int().min(1).max(12).default(1),
-  llmCount: z.number().int().min(0).max(11).default(11),
+  humanCount: z.number().int().min(1).max(32).default(1),
+  llmCount: z.number().int().min(0).max(31).default(11),
   isPublic: z.boolean().default(true),
   autoStart: z.boolean().default(false),
-  seed: z.string().max(100).optional(),
   maxModelTurns: z.number().int().min(10).max(2_000).default(300),
   maxModelTokens: z.number().int().min(10_000).max(50_000_000).default(2_000_000),
+  maxModelOutputTokens: z.number().int().min(64).max(8_192).default(900),
   model: z
     .object({ provider: z.string().min(1).max(40), model: z.string().min(1).max(100), temperature: z.number().min(0).max(2).optional() })
     .optional(),
@@ -23,10 +23,7 @@ const createRoomSchema = z.object({
     id: z.string().regex(/^RULE[A-F0-9]{10}$/),
     version: z.number().int().min(1),
   }).strict().optional(),
-}).refine((input) => input.humanCount + input.llmCount === 12, {
-  message: "API 模式下人类与模型席位必须合计 12 席",
-  path: ["llmCount"],
-});
+}).strict();
 
 export async function GET() {
   try {

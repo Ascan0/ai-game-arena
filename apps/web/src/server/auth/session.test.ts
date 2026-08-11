@@ -8,7 +8,7 @@ vi.mock("server-only", () => ({}));
 
 import { createFileAuthRepository, createMemoryAuthRepository, setAuthRepositoryForTests } from "./repository";
 import { applySessionCookie, ensureGuestSession, getOptionalSession } from "./session";
-import { assertRateLimit, assertSameOriginMutation, RateLimitError } from "../security";
+import { assertRateLimit, assertSameOriginMutation, cleanupExpiredRateLimits, RateLimitError, requestClientRateKey } from "../security";
 
 describe("opaque guest sessions", () => {
   beforeEach(() => {
@@ -76,10 +76,27 @@ describe("mutation request defenses", () => {
     expect(() => assertSameOriginMutation(localAlias)).toThrow("请求来源校验失败");
   });
 
-  it("limits repeated actions per server-side actor", () => {
+  it("limits repeated actions per server-side actor", async () => {
     const scope = `test-${crypto.randomUUID()}`;
-    assertRateLimit(scope, "actor", 2, 60_000);
-    assertRateLimit(scope, "actor", 2, 60_000);
-    expect(() => assertRateLimit(scope, "actor", 2, 60_000)).toThrow(RateLimitError);
+    await assertRateLimit(scope, "actor", 2, 60_000);
+    await assertRateLimit(scope, "actor", 2, 60_000);
+    await expect(assertRateLimit(scope, "actor", 2, 60_000)).rejects.toThrow(RateLimitError);
+  });
+
+  it("uses a stable IP bucket even when the attacker rotates User-Agent", () => {
+    const first = new Request("https://arena.example/api/auth/login", {
+      headers: { "x-forwarded-for": "198.51.100.9", "user-agent": "agent-a" },
+    });
+    const second = new Request("https://arena.example/api/auth/login", {
+      headers: { "x-forwarded-for": "198.51.100.9", "user-agent": "agent-b" },
+    });
+    expect(requestClientRateKey(first)).toBe(requestClientRateKey(second));
+  });
+
+  it("removes expired in-memory limiter windows", async () => {
+    const scope = `cleanup-${crypto.randomUUID()}`;
+    await assertRateLimit(scope, "actor", 1, 1_000);
+    await expect(cleanupExpiredRateLimits(new Date(Date.now() + 2_000))).resolves.toBeGreaterThan(0);
+    await expect(assertRateLimit(scope, "actor", 1, 1_000)).resolves.toBeUndefined();
   });
 });

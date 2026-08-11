@@ -1,7 +1,9 @@
 import "server-only";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import postgres from "postgres";
+import type postgres from "postgres";
+import { getPostgresClient } from "../postgres";
+import { matchDisplayDay } from "./archive";
 import type {
   AutomationJob,
   MatchArchive,
@@ -19,6 +21,7 @@ function materializeJob(job: NewAutomationJob): AutomationJob {
   const now = new Date().toISOString();
   return {
     ...job,
+    kind: job.kind ?? "model_turn",
     status: "pending",
     attempts: 0,
     availableAt: job.availableAt ?? now,
@@ -40,7 +43,10 @@ function safeMatchSummary(archive: MatchArchive): MatchSummaryResponse {
     endedAt: archive.endedAt,
     winner: archive.winner,
     winningReason: archive.winningReason,
-    day: archive.day,
+    gameKind: archive.gameKind,
+    winningSeatIds: archive.winningSeatIds ? [...archive.winningSeatIds] : undefined,
+    generic: archive.generic ? structuredClone(archive.generic) : undefined,
+    day: matchDisplayDay(archive),
     replayVerified: archive.replayVerified,
     actionCount: archive.actionCount,
     seats: structuredClone(archive.seats),
@@ -91,6 +97,8 @@ class MemoryRoomRepository implements RoomRepository {
   private readonly jobs = new Map<string, AutomationJob>();
   private readonly archives = new Map<string, MatchArchive>();
 
+  async healthCheck(): Promise<void> {}
+
   async create(room: RoomRecord, job?: NewAutomationJob | null): Promise<void> {
     if (this.rooms.has(room.id)) throw new Error("房间编号冲突");
     this.rooms.set(room.id, structuredClone(room));
@@ -113,6 +121,14 @@ class MemoryRoomRepository implements RoomRepository {
   async listPublic(limit: number): Promise<RoomRecord[]> {
     return [...this.rooms.values()]
       .filter((room) => room.isPublic)
+      .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit)
+      .map((room) => structuredClone(room));
+  }
+
+  async listOwnedByUser(userId: string, limit: number): Promise<RoomRecord[]> {
+    return [...this.rooms.values()]
+      .filter((room) => room.hostUserId === userId)
       .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, limit)
       .map((room) => structuredClone(room));
@@ -204,6 +220,14 @@ class MemoryRoomRepository implements RoomRepository {
     if (job?.status === "running" && job.leaseOwner === workerId) this.jobs.delete(id);
   }
 
+  async renewJobLease(id: string, workerId: string, leaseMs: number): Promise<boolean> {
+    const job = this.jobs.get(id);
+    if (!job || job.status !== "running" || job.leaseOwner !== workerId) return false;
+    job.leaseUntil = new Date(Date.now() + leaseMs).toISOString();
+    job.updatedAt = new Date().toISOString();
+    return true;
+  }
+
   async failJob(id: string, workerId: string, error: string): Promise<void> {
     const job = this.jobs.get(id);
     if (!job || job.status !== "running" || job.leaseOwner !== workerId) return;
@@ -242,6 +266,12 @@ class MemoryRoomRepository implements RoomRepository {
     return ids.length;
   }
 
+  async deleteOwnedByUser(userId: string): Promise<number> {
+    const ids = [...this.rooms.values()].filter((room) => room.hostUserId === userId).map((room) => room.id);
+    await Promise.all(ids.map((id) => this.delete(id, true)));
+    return ids.length;
+  }
+
   dump(): { rooms: RoomRecord[]; jobs: AutomationJob[]; archives: MatchArchive[] } {
     return {
       rooms: [...this.rooms.values()].map((room) => structuredClone(room)),
@@ -255,7 +285,7 @@ class MemoryRoomRepository implements RoomRepository {
     this.jobs.clear();
     this.archives.clear();
     for (const room of snapshot.rooms ?? []) this.rooms.set(room.id, structuredClone(room));
-    for (const job of snapshot.jobs ?? []) this.jobs.set(job.id, structuredClone(job));
+    for (const job of snapshot.jobs ?? []) this.jobs.set(job.id, { ...structuredClone(job), kind: job.kind ?? "model_turn" });
     for (const archive of snapshot.archives ?? []) this.archives.set(archive.id, structuredClone(archive));
   }
 }
@@ -303,21 +333,26 @@ class FileRoomRepository implements RoomRepository {
     return operation();
   }
 
+  async healthCheck(): Promise<void> { await this.ready; await this.mutations; }
+
   create(room: RoomRecord, job?: NewAutomationJob | null): Promise<void> { return this.mutate(() => this.memory.create(room, job)); }
   get(id: string): Promise<RoomRecord | null> { return this.read(() => this.memory.get(id)); }
   save(room: RoomRecord, expectedRevision: number, job?: NewAutomationJob | null, archive?: MatchArchive | null): Promise<void> { return this.mutate(() => this.memory.save(room, expectedRevision, job, archive)); }
   listPublic(limit: number): Promise<RoomRecord[]> { return this.read(() => this.memory.listPublic(limit)); }
+  listOwnedByUser(userId: string, limit: number): Promise<RoomRecord[]> { return this.read(() => this.memory.listOwnedByUser(userId, limit)); }
   getMatchArchive(id: string): Promise<MatchArchive | null> { return this.read(() => this.memory.getMatchArchive(id)); }
   listMatchArchives(options: { limit: number; publicOnly?: boolean; userId?: string; before?: MatchArchiveCursor }): Promise<MatchArchivePage> { return this.read(() => this.memory.listMatchArchives(options)); }
   listModelProfiles(limit: number): Promise<ModelProfileStats[]> { return this.read(() => this.memory.listModelProfiles(limit)); }
   getModelProfile(profileId: string): Promise<ModelProfileDetail | null> { return this.read(() => this.memory.getModelProfile(profileId)); }
   enqueue(job: NewAutomationJob): Promise<void> { return this.mutate(() => this.memory.enqueue(job)); }
   claimJob(workerId: string, leaseMs: number): Promise<AutomationJob | null> { return this.mutate(() => this.memory.claimJob(workerId, leaseMs)); }
+  renewJobLease(id: string, workerId: string, leaseMs: number): Promise<boolean> { return this.mutate(() => this.memory.renewJobLease(id, workerId, leaseMs)); }
   completeJob(id: string, workerId: string): Promise<void> { return this.mutate(() => this.memory.completeJob(id, workerId)); }
   failJob(id: string, workerId: string, error: string): Promise<void> { return this.mutate(() => this.memory.failJob(id, workerId, error)); }
   queueDepth(): Promise<number> { return this.read(() => this.memory.queueDepth()); }
   delete(id: string, preserveArchive?: boolean): Promise<void> { return this.mutate(() => this.memory.delete(id, preserveArchive)); }
   cleanupExpired(now?: Date): Promise<number> { return this.mutate(() => this.memory.cleanupExpired(now)); }
+  deleteOwnedByUser(userId: string): Promise<number> { return this.mutate(() => this.memory.deleteOwnedByUser(userId)); }
 }
 
 class PostgresRoomRepository implements RoomRepository {
@@ -326,81 +361,20 @@ class PostgresRoomRepository implements RoomRepository {
   private readonly sql;
 
   constructor(url: string) {
-    this.sql = postgres(url, { max: 5, idle_timeout: 20, connect_timeout: 10 });
+    this.sql = getPostgresClient(url);
   }
 
   private async initialize(): Promise<void> {
     if (this.initialized) return;
-    await this.sql`
-      create table if not exists game_rooms (
-        id text primary key,
-        revision integer not null,
-        is_public boolean not null default true,
-        status text not null,
-        created_at timestamptz not null,
-        updated_at timestamptz not null,
-        payload jsonb not null
-      )
-    `;
-    await this.sql`create index if not exists game_rooms_public_created_idx on game_rooms (is_public, created_at desc)`;
-    await this.sql`
-      create table if not exists llm_turn_jobs (
-        id text primary key,
-        room_id text not null references game_rooms(id) on delete cascade,
-        seat_id integer not null,
-        expected_game_version integer not null,
-        status text not null check (status in ('pending', 'running', 'failed')),
-        attempts integer not null default 0,
-        available_at timestamptz not null,
-        lease_owner text,
-        lease_until timestamptz,
-        last_error text,
-        created_at timestamptz not null,
-        updated_at timestamptz not null
-      )
-    `;
-    await this.sql`create index if not exists llm_turn_jobs_claim_idx on llm_turn_jobs (status, available_at, created_at)`;
-    await this.sql`
-      create table if not exists match_archives (
-        id text primary key,
-        is_public boolean not null,
-        host_user_id text,
-        ended_at timestamptz not null,
-        replay_verified boolean not null,
-        payload jsonb not null
-      )
-    `;
-    await this.sql`create index if not exists match_archives_public_ended_idx on match_archives (ended_at desc, id desc) where is_public = true`;
-    await this.sql`create index if not exists match_archives_host_ended_idx on match_archives (host_user_id, ended_at desc, id desc) where host_user_id is not null`;
-    await this.sql`
-      create table if not exists match_participants (
-        match_id text not null references match_archives(id) on delete cascade,
-        user_id text not null,
-        seat_id integer not null,
-        primary key (match_id, user_id)
-      )
-    `;
-    await this.sql`create index if not exists match_participants_user_idx on match_participants (user_id, match_id)`;
-    await this.sql`
-      create table if not exists match_model_results (
-        match_id text not null references match_archives(id) on delete cascade,
-        seat_id integer not null,
-        profile_id text not null,
-        provider text not null,
-        model text not null,
-        role text not null,
-        faction text not null,
-        result text not null check (result in ('win', 'loss', 'draw')),
-        calls integer not null,
-        successful_calls integer not null,
-        input_tokens integer not null,
-        output_tokens integer not null,
-        latency_ms integer not null,
-        primary key (match_id, seat_id)
-      )
-    `;
-    await this.sql`create index if not exists match_model_results_profile_idx on match_model_results (profile_id, match_id)`;
+    await this.sql`select 1 from game_rooms limit 0`;
+    await this.sql`select 1 from llm_turn_jobs limit 0`;
+    await this.sql`select 1 from match_archives limit 0`;
     this.initialized = true;
+  }
+
+  async healthCheck(): Promise<void> {
+    await this.initialize();
+    await this.sql`select 1`;
   }
 
   async create(room: RoomRecord, job?: NewAutomationJob | null): Promise<void> {
@@ -493,9 +467,9 @@ class PostgresRoomRepository implements RoomRepository {
     const now = new Date().toISOString();
     await sql`
       insert into llm_turn_jobs
-        (id, room_id, seat_id, expected_game_version, status, attempts, available_at, created_at, updated_at)
+        (id, kind, room_id, seat_id, expected_game_version, status, attempts, available_at, created_at, updated_at)
       values
-        (${job.id}, ${job.roomId}, ${job.seatId}, ${job.expectedGameVersion}, 'pending', 0, ${job.availableAt ?? now}, ${now}, ${now})
+        (${job.id}, ${job.kind ?? "model_turn"}, ${job.roomId}, ${job.seatId}, ${job.expectedGameVersion}, 'pending', 0, ${job.availableAt ?? now}, ${now}, ${now})
       on conflict (id) do update set
         status = 'pending', attempts = 0, available_at = excluded.available_at,
         lease_owner = null, lease_until = null, last_error = null, updated_at = excluded.updated_at
@@ -529,7 +503,7 @@ class PostgresRoomRepository implements RoomRepository {
         set status = 'running', attempts = attempts + 1, lease_owner = ${workerId},
             lease_until = now() + (${leaseMs} * interval '1 millisecond'), updated_at = now()
         from candidate where job.id = candidate.id
-        returning job.id, job.room_id as "roomId", job.seat_id as "seatId",
+        returning job.id, job.kind, job.room_id as "roomId", job.seat_id as "seatId",
           job.expected_game_version as "expectedGameVersion", job.status, job.attempts,
           job.available_at as "availableAt", job.lease_owner as "leaseOwner",
           job.lease_until as "leaseUntil", job.last_error as "lastError",
@@ -542,6 +516,16 @@ class PostgresRoomRepository implements RoomRepository {
   async completeJob(id: string, workerId: string): Promise<void> {
     await this.initialize();
     await this.sql`delete from llm_turn_jobs where id = ${id} and status = 'running' and lease_owner = ${workerId}`;
+  }
+
+  async renewJobLease(id: string, workerId: string, leaseMs: number): Promise<boolean> {
+    await this.initialize();
+    const rows = await this.sql`
+      update llm_turn_jobs set lease_until = now() + (${leaseMs} * interval '1 millisecond'), updated_at = now()
+      where id = ${id} and status = 'running' and lease_owner = ${workerId}
+      returning id
+    `;
+    return rows.length > 0;
   }
 
   async failJob(id: string, workerId: string, error: string): Promise<void> {
@@ -720,6 +704,23 @@ class PostgresRoomRepository implements RoomRepository {
     `;
     return rows.map((row) => row.payload);
   }
+
+  async listOwnedByUser(userId: string, limit: number): Promise<RoomRecord[]> {
+    await this.initialize();
+    const rows = await this.sql<{ payload: RoomRecord }[]>`
+      select payload from game_rooms where payload ->> 'hostUserId' = ${userId}
+      order by created_at desc limit ${limit}
+    `;
+    return rows.map((row) => row.payload);
+  }
+
+  async deleteOwnedByUser(userId: string): Promise<number> {
+    await this.initialize();
+    const rows = await this.sql`
+      delete from game_rooms where payload ->> 'hostUserId' = ${userId} returning id
+    `;
+    return rows.length;
+  }
 }
 
 const globalRooms = globalThis as typeof globalThis & { __aiArenaRoomRepository?: RoomRepository };
@@ -741,6 +742,10 @@ export function createMemoryRoomRepository(): RoomRepository {
 
 export function createFileRoomRepository(path: string): RoomRepository {
   return new FileRoomRepository(path);
+}
+
+export function createPostgresRoomRepository(url: string): RoomRepository {
+  return new PostgresRoomRepository(url);
 }
 
 export function setRoomRepositoryForTests(repository: RoomRepository | undefined): void {

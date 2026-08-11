@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.9.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm ops:test
+      - run: pnpm build
+      - run: pnpm --filter @ai-arena/web exec playwright install --with-deps chromium
+      - run: pnpm --filter @ai-arena/web test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: apps/web/playwright-report
+          retention-days: 7
+
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+        env:
+          POSTGRES_DB: arena
+          POSTGRES_USER: arena
+          POSTGRES_PASSWORD: owner-ci-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U arena -d arena"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_MIGRATION_URL: postgres://arena:owner-ci-password@127.0.0.1:5432/arena
+      DATABASE_URL: postgres://arena_app:app-ci-password@127.0.0.1:5432/arena
+      POSTGRES_TEST_MIGRATION_URL: postgres://arena:owner-ci-password@127.0.0.1:5432/arena_test
+      POSTGRES_TEST_URL: postgres://arena_app:app-ci-password@127.0.0.1:5432/arena_test
+      POSTGRES_APP_PASSWORD: app-ci-password
+      MODEL_CREDENTIALS_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.9.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm db:migrate
+      - run: pnpm db:create:test
+      - run: pnpm db:migrate:test
+      - run: pnpm db:grant:test
+      - run: pnpm test:postgres
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate production Compose
+        env:
+          PUBLIC_DOMAIN: arena.example.com
+          POSTGRES_PASSWORD: owner-password-for-compose-validation
+          POSTGRES_APP_PASSWORD: app-password-for-compose-validation
+          MODEL_CREDENTIALS_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY
+          OPS_METRICS_TOKEN: compose-validation-token-with-32-characters
+          AI_ARENA_IMAGE: ai-game-arena:ci-validation
+          NODE_IMAGE: node:24-alpine@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43
+          POSTGRES_IMAGE: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+          CADDY_IMAGE: caddy:2.10-alpine@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        run: docker compose -f docker-compose.prod.yml config --quiet
+      - name: Validate release configuration gate
+        env:
+          PUBLIC_DOMAIN: arena.test.example.net
+          POSTGRES_PASSWORD: owner-password-for-release-validation-123
+          POSTGRES_APP_PASSWORD: application-password-for-release-validation-456
+          MODEL_CREDENTIALS_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY
+          OPS_METRICS_TOKEN: release-validation-token-with-32-characters
+          BACKUP_ENCRYPTION_KEY: YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODg
+          AI_ARENA_IMAGE: ai-game-arena:ci-validation
+          NODE_IMAGE: node:24-alpine@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43
+          POSTGRES_IMAGE: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+          CADDY_IMAGE: caddy:2.10-alpine@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+          ACCOUNT_REGISTRATION_ENABLED: "false"
+          SKIP_REMOTE_CHECKS: "1"
+        run: node scripts/release-preflight.mjs
+      - run: docker build --build-arg NODE_IMAGE=node:24-alpine@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43 --tag ai-game-arena:${{ github.sha }} .

@@ -14,6 +14,9 @@ describe("room model credential boundary", () => {
     vi.stubEnv("NODE_ENV", "test");
     vi.stubEnv("MODEL_CREDENTIALS_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY");
     vi.stubEnv("DATABASE_URL", "");
+    vi.stubEnv("PLATFORM_LLM_API_KEY", "");
+    vi.stubEnv("PLATFORM_LLM_PROVIDER", "");
+    vi.stubEnv("PLATFORM_LLM_MODEL", "");
     setRoomRepositoryForTests(createMemoryRoomRepository());
   });
 
@@ -54,6 +57,43 @@ describe("room model credential boundary", () => {
     await clearModelSeat(created.roomId, HOST_USER_ID, 2);
     const cleared = await getRoomView(created.roomId, HOST_USER_ID);
     expect(cleared.modelConfigurations.find((item) => item.seatId === 2)?.configured).toBe(false);
+  });
+
+  it("stores a platform selection without persisting or returning the platform API key", async () => {
+    const platformKey = "platform-secret-never-persisted";
+    vi.stubEnv("PLATFORM_LLM_API_KEY", platformKey);
+    vi.stubEnv("PLATFORM_LLM_PROVIDER", "openai");
+    vi.stubEnv("PLATFORM_LLM_MODEL", "platform-test-model");
+    const repository = createMemoryRoomRepository();
+    setRoomRepositoryForTests(repository);
+    const created = await createRoom({
+      name: "platform-credential-test",
+      hostName: "host",
+      humanCount: 1,
+      llmCount: 11,
+      isPublic: false,
+    }, HOST_USER_ID);
+
+    await configureModelSeat(created.roomId, HOST_USER_ID, 2, {
+      source: "platform",
+      temperature: 0.3,
+      strategy: "稳健决策",
+    });
+
+    const response = await getRoomView(created.roomId, HOST_USER_ID);
+    expect(response.platformModel).toMatchObject({ available: true, provider: "openai", model: "platform-test-model" });
+    expect(response.modelConfigurations.find((item) => item.seatId === 2)).toMatchObject({ source: "platform", configured: true });
+    const stored = await repository.get(created.roomId);
+    expect(stored?.modelCredentials[0]).not.toHaveProperty("apiKey");
+    expect(JSON.stringify({ response, stored })).not.toContain(platformKey);
+  });
+
+  it("refuses platform mode when the service provider has not configured a model", async () => {
+    const created = await createRoom({ name: "no-platform", hostName: "host", humanCount: 1, llmCount: 11, isPublic: false }, HOST_USER_ID);
+    await expect(configureModelSeat(created.roomId, HOST_USER_ID, 2, {
+      source: "platform",
+      temperature: 0.7,
+    })).rejects.toThrow("平台模型服务尚未配置");
   });
 
   it("binds host and invited seats to server-side users and restores their private views", async () => {
@@ -97,7 +137,6 @@ describe("room model credential boundary", () => {
     setRoomRepositoryForTests(repository);
     const initial = createGame({
       id: "SPECTATE",
-      seed: "spectator-boundary",
       seats: Array.from({ length: 12 }, (_, index) => ({ id: index + 1, name: `${index + 1}`, controller: "bot" as const })),
     });
     const game = startGame(initial);
@@ -144,7 +183,6 @@ describe("room model credential boundary", () => {
     setRoomRepositoryForTests(repository);
     const initial = createGame({
       id: "MUTATE01",
-      seed: "mutation-test",
       seats: Array.from({ length: 12 }, (_, index) => ({ id: index + 1, name: `${index + 1}`, controller: "human" as const })),
     });
     const game = startGame(initial);

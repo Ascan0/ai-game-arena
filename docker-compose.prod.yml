@@ -1,0 +1,155 @@
+name: ai-game-arena
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:?POSTGRES_IMAGE must pin postgres by digest}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: arena
+      POSTGRES_USER: arena
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - arena_postgres:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arena -d arena"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    security_opt: ["no-new-privileges:true"]
+
+  migrate:
+    image: ${AI_ARENA_IMAGE:?AI_ARENA_IMAGE is required}
+    build:
+      context: .
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:?NODE_IMAGE must pin node by digest}
+    restart: "no"
+    user: node
+    command: ["sh", "-c", "node scripts/migrate-postgres.mjs && node scripts/configure-app-role.mjs"]
+    environment:
+      DATABASE_MIGRATION_URL: postgres://arena:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/arena
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [backend]
+    security_opt: ["no-new-privileges:true"]
+
+  web:
+    image: ${AI_ARENA_IMAGE:?AI_ARENA_IMAGE is required}
+    build:
+      context: .
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:?NODE_IMAGE must pin node by digest}
+    restart: unless-stopped
+    user: node
+    expose: ["7860"]
+    environment: &app-environment
+      DATABASE_URL: postgres://arena_app:${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required}@postgres:5432/arena
+      POSTGRES_POOL_MAX: ${POSTGRES_POOL_MAX:-10}
+      MODEL_CREDENTIALS_KEY: ${MODEL_CREDENTIALS_KEY:?MODEL_CREDENTIALS_KEY is required}
+      OPS_METRICS_TOKEN: ${OPS_METRICS_TOKEN:?OPS_METRICS_TOKEN is required}
+      APP_ORIGIN: https://${PUBLIC_DOMAIN:?PUBLIC_DOMAIN is required}
+      SESSION_COOKIE_SECURE: "true"
+      AUTOMATION_WORKER_ENABLED: "false"
+      DEFAULT_LLM_PROVIDER: ${DEFAULT_LLM_PROVIDER:-openai}
+      DEFAULT_LLM_MODEL: ${DEFAULT_LLM_MODEL:-gpt-4.1-mini}
+      PLATFORM_LLM_LABEL: ${PLATFORM_LLM_LABEL:-平台托管模型}
+      PLATFORM_LLM_PROVIDER: ${PLATFORM_LLM_PROVIDER:-}
+      PLATFORM_LLM_MODEL: ${PLATFORM_LLM_MODEL:-}
+      PLATFORM_LLM_API_KEY: ${PLATFORM_LLM_API_KEY:-}
+      PLATFORM_LLM_BASE_URL: ${PLATFORM_LLM_BASE_URL:-}
+      PLATFORM_LLM_MAX_TURNS_PER_ROOM: ${PLATFORM_LLM_MAX_TURNS_PER_ROOM:-100}
+      PLATFORM_LLM_MAX_TOKENS_PER_ROOM: ${PLATFORM_LLM_MAX_TOKENS_PER_ROOM:-500000}
+      PLATFORM_LLM_REQUIRE_VERIFIED_ACCOUNT: ${PLATFORM_LLM_REQUIRE_VERIFIED_ACCOUNT:-true}
+      PLATFORM_LLM_MAX_TURNS_PER_USER_DAY: ${PLATFORM_LLM_MAX_TURNS_PER_USER_DAY:-200}
+      PLATFORM_LLM_MAX_TOKENS_PER_USER_DAY: ${PLATFORM_LLM_MAX_TOKENS_PER_USER_DAY:-1000000}
+      PLATFORM_LLM_BILLING_MODE: ${PLATFORM_LLM_BILLING_MODE:-sponsored}
+      PLATFORM_LLM_BILLING_NOTICE: ${PLATFORM_LLM_BILLING_NOTICE:-平台赞助测试额度，不向用户收取费用；额度耗尽后不会继续调用。}
+      MODEL_COMPATIBLE_ALLOWED_HOSTS: ${MODEL_COMPATIBLE_ALLOWED_HOSTS:-}
+      RULE_AUTHOR_LLM_MODEL: ${RULE_AUTHOR_LLM_MODEL:-}
+      RULE_AUTHOR_LLM_BASE_URL: ${RULE_AUTHOR_LLM_BASE_URL:-}
+      RULE_AUTHOR_LLM_API_KEY: ${RULE_AUTHOR_LLM_API_KEY:-}
+      ACCOUNT_REGISTRATION_ENABLED: ${ACCOUNT_REGISTRATION_ENABLED:-true}
+      EMAIL_DELIVERY_MODE: ${EMAIL_DELIVERY_MODE:-disabled}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [frontend, backend]
+    read_only: true
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=1777
+      - /app/apps/web/.next/cache:uid=1000,gid=1000,mode=0755
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    cpus: 1.5
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:7860/api/ready"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  worker:
+    image: ${AI_ARENA_IMAGE:?AI_ARENA_IMAGE is required}
+    restart: unless-stopped
+    user: node
+    command: ["node", "node_modules/next/dist/bin/next", "start", "-H", "0.0.0.0", "-p", "7861"]
+    expose: ["7861"]
+    environment:
+      <<: *app-environment
+      AUTOMATION_WORKER_ENABLED: "true"
+      PORT: "7861"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [backend]
+    read_only: true
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=1777
+      - /app/apps/web/.next/cache:uid=1000,gid=1000,mode=0755
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    cpus: 1.5
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:7861/api/ready"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  caddy:
+    image: ${CADDY_IMAGE:?CADDY_IMAGE must pin caddy by digest}
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?PUBLIC_DOMAIN is required}
+    volumes:
+      - ./infra/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+    networks: [frontend]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+
+networks:
+  frontend:
+  backend:
+    internal: true
+
+volumes:
+  arena_postgres:
+  caddy_data:
+  caddy_config:

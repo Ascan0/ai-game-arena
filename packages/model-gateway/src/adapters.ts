@@ -1,10 +1,42 @@
 import type { ProviderAdapter, ProviderResponse } from "./types";
 
-async function checkedJson(response: Response): Promise<unknown> {
+export const MAX_PROVIDER_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+export async function checkedJson(response: Response, maxBytes = MAX_PROVIDER_RESPONSE_BYTES): Promise<unknown> {
   if (!response.ok) {
     throw new Error(`模型服务返回 HTTP ${response.status}`);
   }
-  return response.json();
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) throw new Error("模型服务响应超过大小上限");
+  if (!response.body) throw new Error("模型服务响应缺少正文");
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel("response too large");
+        throw new Error("模型服务响应超过大小上限");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    throw new Error("模型服务没有返回有效 JSON");
+  }
 }
 
 function withTimeout(signal?: AbortSignal): { signal: AbortSignal; clear: () => void } {
@@ -36,6 +68,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     apiKey: string;
     baseUrl?: string;
     temperature?: number;
+    maxOutputTokens: number;
     system: string;
     prompt: string;
     signal?: AbortSignal;
@@ -52,6 +85,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           { role: "user", content: input.prompt },
         ],
       };
+      body[this.id === "openai" ? "max_completion_tokens" : "max_tokens"] = input.maxOutputTokens;
       if (this.jsonMode) body.response_format = { type: "json_object" };
       const data = (await checkedJson(
         await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
@@ -59,6 +93,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           headers: { Authorization: `Bearer ${input.apiKey}`, "Content-Type": "application/json" },
           body: JSON.stringify(body),
           signal: timer.signal,
+          redirect: "error",
         }),
       )) as {
         choices?: Array<{ message?: { content?: string } }>;
@@ -82,6 +117,7 @@ export class AnthropicAdapter implements ProviderAdapter {
     model: string;
     apiKey: string;
     temperature?: number;
+    maxOutputTokens: number;
     system: string;
     prompt: string;
     signal?: AbortSignal;
@@ -98,12 +134,13 @@ export class AnthropicAdapter implements ProviderAdapter {
           },
           body: JSON.stringify({
             model: input.model,
-            max_tokens: 900,
+            max_tokens: input.maxOutputTokens,
             temperature: input.temperature ?? 0.7,
             system: input.system,
             messages: [{ role: "user", content: input.prompt }],
           }),
           signal: timer.signal,
+          redirect: "error",
         }),
       )) as {
         content?: Array<{ type: string; text?: string }>;
@@ -124,6 +161,7 @@ export class GeminiAdapter implements ProviderAdapter {
     model: string;
     apiKey: string;
     temperature?: number;
+    maxOutputTokens: number;
     system: string;
     prompt: string;
     signal?: AbortSignal;
@@ -139,9 +177,10 @@ export class GeminiAdapter implements ProviderAdapter {
             body: JSON.stringify({
               systemInstruction: { parts: [{ text: input.system }] },
               contents: [{ role: "user", parts: [{ text: input.prompt }] }],
-              generationConfig: { temperature: input.temperature ?? 0.7, responseMimeType: "application/json" },
+              generationConfig: { temperature: input.temperature ?? 0.7, maxOutputTokens: input.maxOutputTokens, responseMimeType: "application/json" },
             }),
             signal: timer.signal,
+            redirect: "error",
           },
         ),
       )) as {

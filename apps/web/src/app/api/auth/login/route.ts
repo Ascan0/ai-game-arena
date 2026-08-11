@@ -14,6 +14,7 @@ export async function POST(request: Request) {
         kind: ensured.auth.kind,
         displayName: ensured.auth.displayName,
         email: ensured.auth.email,
+        emailVerified: ensured.auth.emailVerified,
       },
     }, ensured, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {

@@ -74,6 +74,21 @@ describe("durable automation repository contract", () => {
     expect(await repository.queueDepth()).toBe(0);
   });
 
+  it("renews only the current owner's lease and prevents premature reclaim", async () => {
+    const repository = createMemoryRoomRepository();
+    const room = roomRecord();
+    const job = { id: "ROOMTEST:1:2", roomId: room.id, seatId: 2, expectedGameVersion: 1 };
+    await repository.create(room, job);
+
+    expect(await repository.claimJob("worker-a", 50)).toMatchObject({ leaseOwner: "worker-a" });
+    expect(await repository.renewJobLease(job.id, "worker-b", 90_000)).toBe(false);
+    expect(await repository.renewJobLease(job.id, "worker-a", 90_000)).toBe(true);
+    expect(await repository.claimJob("worker-b", 90_000)).toBeNull();
+
+    await repository.completeJob(job.id, "worker-a");
+    expect(await repository.renewJobLease(job.id, "worker-a", 90_000)).toBe(false);
+  });
+
   it("expires abandoned rooms and cascades their queued work", async () => {
     const repository = createMemoryRoomRepository();
     const room = roomRecord();

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 
-import { classicRulePackConfig } from "@ai-arena/game-core";
+import { classicRulePackConfig, flexibleRulePackConfig, genericRulePackConfig } from "@ai-arena/game-core";
 import { createMemoryRoomRepository, setRoomRepositoryForTests } from "../rooms/repository";
 import { createRoom } from "../rooms/service";
 import { createMemoryRulePackageRepository, setRulePackageRepositoryForTests } from "./repository";
@@ -38,8 +38,11 @@ describe("versioned restricted rule packages", () => {
     }, "owner");
 
     expect(second).toMatchObject({ version: 2, latestVersion: 2, owned: true });
-    expect((await getRulePackage(first.id, "owner", 1)).config.rules.maxDays).toBe(10);
-    expect((await getRulePackage(first.id, "owner", 2)).config.rules.maxDays).toBe(8);
+    const firstVersion = (await getRulePackage(first.id, "owner", 1)).config;
+    const secondVersion = (await getRulePackage(first.id, "owner", 2)).config;
+    if (firstVersion.base === "generic-strategy" || secondVersion.base === "generic-strategy") throw new Error("expected werewolf configs");
+    expect(firstVersion.rules.maxDays).toBe(10);
+    expect(secondVersion.rules.maxDays).toBe(8);
     await expect(saveRuleDraft({
       id: first.id,
       expectedVersion: 1,
@@ -75,6 +78,8 @@ describe("versioned restricted rule packages", () => {
     const saved = await saveRuleDraft({ name: "六日无自爆", config }, "owner");
     const resolved = await resolveRulePackageForRoom("owner", { id: saved.id, version: saved.version });
 
+    expect(resolved.kind).toBe("werewolf");
+    if (resolved.kind !== "werewolf") throw new Error("预期为狼人杀规则包");
     expect(resolved.rules).toMatchObject({ maxDays: 6, allowWolfSelfDestruct: false });
     const repository = createMemoryRoomRepository();
     setRoomRepositoryForTests(repository);
@@ -89,5 +94,41 @@ describe("versioned restricted rule packages", () => {
     const stored = await repository.get(recreated.roomId);
     expect(stored?.game.rules).toMatchObject({ maxDays: 6, allowWolfSelfDestruct: false });
     expect(stored?.rulePackage).toMatchObject({ id: saved.id, version: 1, name: "六日无自爆" });
+  });
+
+  it("creates a dynamic-seat room from a retained flexible rule version", async () => {
+    const config = flexibleRulePackConfig(10);
+    const saved = await saveRuleDraft({ name: "十人创意玩法", config }, "owner");
+    await publishRulePackage(saved.id, "owner", saved.version);
+    const repository = createMemoryRoomRepository();
+    setRoomRepositoryForTests(repository);
+
+    const created = await createRoom({
+      name: "十人测试局",
+      hostName: "房主",
+      humanCount: 2,
+      llmCount: 8,
+      isPublic: true,
+      rulePackage: { id: saved.id, version: saved.version },
+    }, "owner");
+    const stored = await repository.get(created.roomId);
+
+    expect(stored?.game.seats).toHaveLength(10);
+    expect(stored?.game.seats.map((seat) => seat.role).toSorted()).toEqual(
+      Object.entries(config.roles).flatMap(([role, count]) => Array.from({ length: count }, () => role)).toSorted(),
+    );
+    expect((await listRulePackages(null, "public"))[0]).toMatchObject({ id: saved.id, publishedVersion: 1, config: { playerCount: 10 } });
+  });
+
+  it("versions, publishes, and resolves generic blueprints with a referee adapter", async () => {
+    const config = genericRulePackConfig("board-strategy", 2);
+    config.blueprint.setup = "在 9×9 棋盘上开始，棋盘为空，两名玩家轮流落子。";
+    config.blueprint.legalActions = ["在裁判判定为空且合法的交叉点落下一枚己方棋子", "在允许停着时选择停着"];
+    config.blueprint.victoryConditions = ["双方连续停着后按领地与提子计分，得分较高者获胜"];
+    const saved = await saveRuleDraft({ name: "九路领地棋", config }, "owner");
+    const published = await publishRulePackage(saved.id, "owner", saved.version);
+
+    expect(published).toMatchObject({ visibility: "public", config: { base: "generic-strategy", engineStatus: "ready", blueprint: { adapter: "go-v1" } } });
+    await expect(resolveRulePackageForRoom("owner", { id: saved.id, version: saved.version })).resolves.toMatchObject({ kind: "generic", playerCount: 2, config: { blueprint: { adapter: "go-v1" } } });
   });
 });

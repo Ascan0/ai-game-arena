@@ -10,7 +10,25 @@
     "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
+    "ops:test": "node --test scripts/*.test.mjs",
+    "secrets:bootstrap": "node scripts/bootstrap-local-secrets.mjs",
+    "db:migrate": "pnpm --filter @ai-arena/web db:migrate",
+    "db:create:test": "pnpm --filter @ai-arena/web db:create:test",
+    "db:grant": "pnpm --filter @ai-arena/web db:grant",
+    "db:grant:test": "pnpm --filter @ai-arena/web db:grant:test",
+    "db:migrate:test": "pnpm --filter @ai-arena/web db:migrate:test",
+    "test:postgres": "pnpm --filter @ai-arena/web test:postgres",
+    "backup:file": "node scripts/backup-state.mjs",
+    "restore:file": "node scripts/restore-state.mjs",
+    "backup:postgres": "node --env-file-if-exists=.env.production scripts/postgres-backup.mjs",
+    "restore:postgres:drill": "node --env-file-if-exists=.env.production scripts/postgres-restore-drill.mjs",
+    "load:http": "node scripts/load-http.mjs",
+    "load:sse": "node scripts/load-sse.mjs",
+    "clean": "node scripts/clean-generated.mjs",
+    "deploy:production": "sh scripts/deploy-production.sh",
+    "rollback:production": "sh scripts/rollback-production.sh",
+    "release:preflight": "node --env-file-if-exists=.env.production scripts/release-preflight.mjs",
     "compat": "pnpm --filter @ai-arena/model-gateway test:compat",
-    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm ops:test && pnpm build"
   }
 }
