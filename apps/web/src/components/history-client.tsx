@@ -53,6 +53,12 @@ async function fetchMatchPage(scope: "public" | "mine", cursor?: string): Promis
 
 export function HistoryClient() {
   const [scope, setScope] = useState<"public" | "mine">("public");
+  return <HistoryView key={scope} scope={scope} changeScope={setScope} />;
+}
+
+type Scope = "public" | "mine";
+
+function HistoryView({ scope, changeScope }: { scope: Scope; changeScope: (scope: Scope) => void }) {
   const [matches, setMatches] = useState<MatchSummary[]>([]);
   const [profiles, setProfiles] = useState<ModelStats[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -60,30 +66,31 @@ export function HistoryClient() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
 
+  const [profileError, setProfileError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
   useEffect(() => {
     let active = true;
-    Promise.all([
-      fetchMatchPage(scope),
-      fetch("/api/models?limit=30").then(async (response) => {
-        const body = await response.json();
-        if (!response.ok) throw new Error(body.error ?? "读取模型档案失败");
-        return body.profiles ?? [];
-      }),
-    ]).then(([history, nextProfiles]) => {
+    fetchMatchPage(scope).then(history => {
       if (!active) return;
       setMatches(history.matches);
       setNextCursor(history.nextCursor);
-      setProfiles(nextProfiles);
-    }).catch((cause) => active && setError(cause instanceof Error ? cause.message : "读取失败"))
-      .finally(() => active && setLoading(false));
+    }).catch(cause => {
+      if (active) setError(cause instanceof Error ? cause.message : "读取失败");
+    }).finally(() => { if (active) setLoading(false); });
+    fetch("/api/models?limit=30").then(async response => {
+      if (!response.ok) throw new Error("读取模型档案失败");
+      const body = await response.json();
+      if (active) setProfiles(body.profiles ?? []);
+    }).catch(() => { if (active) setProfileError(true); });
     return () => { active = false; };
-  }, [scope]);
+  }, [scope, attempt]);
 
-  function changeScope(nextScope: "public" | "mine") {
-    if (nextScope === scope) return;
+  function retry() {
     setLoading(true);
     setError("");
-    setScope(nextScope);
+    setProfileError(false);
+    setAttempt(value => value + 1);
   }
 
   async function loadMore() {
@@ -118,7 +125,9 @@ export function HistoryClient() {
           </div>
         </div>
         {error && <StatusNotice className="history-error" tone="danger">{error}</StatusNotice>}
-        {loading ? <div className="history-empty"><LoaderCircle className="spin" /><span>正在整理档案…</span></div> : matches.length === 0 ? (
+        {loading ? <div className="history-empty"><LoaderCircle className="spin" /><span>正在整理档案…</span></div> : error && !matches.length ? (
+          <button className="history-more" onClick={retry}>重新加载对局</button>
+        ) : matches.length === 0 ? (
           <div className="history-empty"><History /><strong>{scope === "mine" ? "还没有属于你的已结束对局" : "还没有可公开复盘的对局"}</strong><Link href="/rooms/new">创建一场牌局</Link></div>
         ) : (
           <div className="archive-table" role="table" aria-label="结束对局">
@@ -147,7 +156,7 @@ export function HistoryClient() {
         <div className="history-section-heading">
           <div><Bot size={19} /><div><h2 id="model-ranking-title">模型档案</h2><span>仅统计公开、复盘验证通过的模型席位</span></div></div>
         </div>
-        {profiles.length === 0 ? <div className="history-empty compact"><Bot /><span>完成一场公开模型对局后，这里会生成真实战绩。</span></div> : (
+        {profileError ? <StatusNotice className="history-error" tone="danger">模型档案暂时不可用，切换范围或刷新后重试。</StatusNotice> : profiles.length === 0 ? <div className="history-empty compact"><Bot /><span>完成一场公开模型对局后，这里会生成真实战绩。</span></div> : (
           <div className="model-table" role="table" aria-label="模型排行榜">
             <div className="model-row model-head" role="row"><span>#</span><span>模型</span><span>场次</span><span>胜 / 平 / 负</span><span>胜率</span><span>调用</span><span>平均延迟</span><span /></div>
             {profiles.map((profile, index) => <Link href={`/models/${profile.profileId}`} className="model-row" role="row" key={profile.profileId}>

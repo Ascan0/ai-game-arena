@@ -2,7 +2,7 @@
 
 import { ArrowLeft, CheckCircle2, CircleStop, Clock3, LoaderCircle, Pause, Play, RotateCcw, ShieldCheck } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 interface Replay {
   id: string;
@@ -31,37 +31,83 @@ const gameKindNames: Record<string, string> = { strategy: "通用策略", market
 const adapterNames: Record<string, string> = { "strategy-v1": "通用策略裁判", "market-v1": "经济市场裁判", "go-v1": "9 路围棋裁判", "xiangqi-v1": "中国象棋裁判" };
 
 export function ReplayClient({ matchId }: { matchId: string }) {
+  const [attempt, setAttempt] = useState(0);
+  return <ReplayLoader key={`${matchId}:${attempt}`} matchId={matchId} retry={() => setAttempt(value => value + 1)} />;
+}
+
+function ReplayLoader({ matchId, retry }: { matchId: string; retry: () => void }) {
   const [replay, setReplay] = useState<Replay | null>(null);
   const [error, setError] = useState("");
-  const [cursor, setCursor] = useState(0);
-  const [playing, setPlaying] = useState(false);
 
   useEffect(() => {
-    fetch(`/api/replays/${matchId}`, { cache: "no-store" }).then(async (response) => {
+    const controller = new AbortController();
+    fetch(`/api/replays/${encodeURIComponent(matchId)}`, { cache: "no-store", signal: controller.signal }).then(async (response) => {
       const body = await response.json();
-      if (!response.ok) throw new Error(body.error ?? "读取复盘失败");
-      setReplay(body);
-      setCursor(Math.max(0, (body.publicEvents?.length ?? 1) - 1));
-    }).catch((cause) => setError(cause instanceof Error ? cause.message : "读取复盘失败"));
+      if (!response.ok) throw new Error(body.error || "读取复盘失败");
+      if (!controller.signal.aborted) setReplay(body);
+    }).catch((cause) => {
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "读取复盘失败");
+    });
+    return () => controller.abort();
   }, [matchId]);
 
-  useEffect(() => {
-    if (!playing || !replay?.publicEvents.length) return;
-    const timer = window.setInterval(() => setCursor((current) => {
-      if (current >= replay.publicEvents.length - 1) { setPlaying(false); return current; }
-      return current + 1;
-    }), 800);
-    return () => window.clearInterval(timer);
-  }, [playing, replay]);
-
-  if (error) return <div className="replay-state"><CircleStop /><strong>{error}</strong><Link href="/history">返回对局历史</Link></div>;
+  if (error) return <div className="replay-state"><CircleStop /><strong>{error}</strong><button onClick={retry}>重新加载</button><Link href="/history">返回对局历史</Link></div>;
   if (!replay) return <div className="replay-state"><LoaderCircle className="spin" /><span>正在校验复盘档案…</span></div>;
+  return <ReplayTimeline replay={replay} />;
+}
+
+function ReplayTimeline({ replay }: { replay: Replay }) {
+  const total = replay.publicEvents.length;
+  const last = Math.max(0, total - 1);
+  const [cursor, setCursor] = useState(last);
+  const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState(1);
+  const [search, setSearch] = useState("");
+  const revealOnSeek = useRef(false);
+  const timeline = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!playing || cursor >= last) return;
+    const timer = window.setTimeout(() => {
+      setCursor(cursor + 1);
+      if (cursor + 1 === last) setPlaying(false);
+    }, 800 / speed);
+    return () => window.clearTimeout(timer);
+  }, [playing, cursor, speed, last]);
+
+  useEffect(() => {
+    const list = timeline.current;
+    if (!list) return;
+    list.scrollTop = list.scrollHeight;
+    if (revealOnSeek.current) {
+      list.scrollIntoView({ block: "nearest" });
+      revealOnSeek.current = false;
+    }
+  }, [cursor, playing]);
+
+  function seek(index: number) {
+    if (cursor === index) {
+      timeline.current?.scrollIntoView({ block: "nearest" });
+    } else {
+      revealOnSeek.current = true;
+    }
+    setPlaying(false);
+    setCursor(index);
+  }
+
   const isGeneric = Boolean(replay.gameKind && replay.gameKind !== "werewolf");
   const displayRound = replay.generic?.finalRound ?? replay.day;
   const winnerName = replay.winner === "good" ? "好人胜利" : replay.winner === "wolves" ? "狼人胜利" : replay.winner === "players" ? `${replay.winningSeatIds?.join("、") ?? "玩家"} 号胜利` : "对局平局";
   const visibleEvents = replay.publicEvents.slice(0, cursor + 1);
   const currentEvent = replay.publicEvents[cursor];
   const eventLabel = (event: Replay["publicEvents"][number]) => `第 ${isGeneric ? Math.min(event.day, displayRound) : event.day} ${isGeneric ? "轮" : "天"} · ${phaseNames[event.phase] ?? event.phase}`;
+
+  const query = search.trim().toLowerCase();
+  const matches = query ? replay.publicEvents.flatMap((event, index) =>
+    `${eventLabel(event)} ${event.message}`.toLowerCase().includes(query) ? [index] : []
+  ) : [];
+  const nextMatch = matches.find(index => index > cursor) ?? matches[0];
+  const previousMatch = matches.findLast(index => index < cursor) ?? matches[matches.length - 1];
 
   return <div className="replay-layout">
     <header className={`replay-verdict ${replay.winner}`}>
@@ -74,12 +120,31 @@ export function ReplayClient({ matchId }: { matchId: string }) {
       <div className="replay-playback">
         <div className="playback-heading"><div><Clock3 size={17} /><span>公开事件时间线</span></div><strong>{currentEvent ? eventLabel(currentEvent) : "无公开事件"}</strong></div>
         <div className="playback-controls">
-          <button aria-label="从头播放" onClick={() => { setCursor(0); setPlaying(true); }}><RotateCcw size={15} /></button>
-          <button aria-label={playing ? "暂停" : "播放"} onClick={() => { if (cursor >= replay.publicEvents.length - 1) setCursor(0); setPlaying((value) => !value); }}>{playing ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}</button>
-          <input aria-label="复盘进度" type="range" min="0" max={Math.max(0, replay.publicEvents.length - 1)} value={cursor} onChange={(event) => { setPlaying(false); setCursor(Number(event.target.value)); }} />
-          <span>{replay.publicEvents.length ? cursor + 1 : 0} / {replay.publicEvents.length}</span>
+          <button disabled={total < 2} aria-label="从头播放" onClick={() => { revealOnSeek.current = true; setCursor(0); setPlaying(true); }}><RotateCcw size={15} /></button>
+          <button disabled={total < 2} aria-label={playing ? "暂停" : "播放"} onClick={() => { revealOnSeek.current = !playing; if (cursor >= last) setCursor(0); setPlaying((value) => !value); }}>{playing ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}</button>
+          <input aria-label="复盘进度" disabled={total < 2} type="range" min="0" max={last} value={cursor} onChange={event => seek(Number(event.target.value))} />
+          <span>{total ? cursor + 1 : 0} / {total}</span>
         </div>
-        <div className="replay-events" aria-live="polite">
+        <div className="replay-tools">
+          <button disabled={!cursor} onClick={() => seek(cursor - 1)}>上一条</button>
+          <button disabled={cursor >= last} onClick={() => seek(cursor + 1)}>下一条</button>
+          <select aria-label="播放速度" disabled={total < 2} value={speed} onChange={event => setSpeed(Number(event.target.value))}>
+            {[0.5, 1, 2, 4].map(rate => <option key={rate} value={rate}>{rate}×</option>)}
+          </select>
+          <input aria-label="搜索公开事件" type="search" disabled={!total} placeholder="搜索发言、阶段或轮次" value={search}
+            onChange={event => { setPlaying(false); setSearch(event.target.value); }}
+            onKeyDown={event => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing && matches.length) {
+                seek(event.shiftKey ? previousMatch : nextMatch);
+              }
+            }} />
+          {query && <>
+            <span role="status">{matches.length ? `${matches.length} 条匹配` : "没有匹配事件"}</span>
+            <button disabled={!matches.length} onClick={() => seek(previousMatch)}>上一处</button>
+            <button disabled={!matches.length} onClick={() => seek(nextMatch)}>下一处</button>
+          </>}
+        </div>
+        <div className="replay-events" ref={timeline} aria-live="polite">
           {visibleEvents.length === 0 ? <p>本局没有可公开展示的事件。</p> : visibleEvents.map((event, index) => <article className={index === visibleEvents.length - 1 ? "current" : ""} key={event.id}>
             <time>{String(event.sequence).padStart(3, "0")}</time><i className={`event-${event.type}`} />
             <div><span>{eventLabel(event)}</span><p>{event.message}</p></div>
